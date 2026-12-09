@@ -868,18 +868,23 @@ def evaluate_xau_psych_strategy(
 
 
 def _format_briefing_message(now_alg: datetime.datetime, agents_res: dict, news_msg: str) -> str:
+    total_all = sum(
+        a.get("total_strategies", 50 if sym == "XAUUSD" else 28)
+        for sym, a in agents_res.items()
+    )
     lines = [
         f"MULTI-AGENT TRADING BRIEFING ({now_alg.strftime('%Y-%m-%d %H:%M')} Algiers)",
-        "5 Market Agents x 15 Strategies -> ManagerAgent | 06:00-18:00",
-        f"Risk: $25/trade | Max 2/Day | News: {news_msg}",
+        f"5 Market Agents ({total_all} Strategies: Gold 50 + 4x28) -> ManagerAgent | 08:00-18:00",
+        f"Risk: $25/trade | Max 2/Day (1/Market) | News: {news_msg}",
         "",
     ]
     for sym, a in agents_res.items():
+        tot = a.get("total_strategies", 50 if sym == "XAUUSD" else 28)
         if a.get("error"):
             lines.append(f"• {a['agent']}: Feed error")
         else:
             lines.append(
-                f"• {a['agent']}: {a['close_price']} | BUY {a['buy_votes']}/15 SELL {a['sell_votes']}/15 | "
+                f"• {a['agent']}: {a['close_price']} | BUY {a['buy_votes']}/{tot} SELL {a['sell_votes']}/{tot} | "
                 f"ADX {a['adx']} | {a.get('manager_decision', 'WAIT')}"
             )
     lines.append("\nManual entry only. Trade duration must be > 5 minutes.")
@@ -1014,13 +1019,21 @@ def evaluate_once(
         clean_agents[sym] = {k: v for k, v in p.items() if k != "bar_dt"}
 
     is_weekday = now_alg.weekday() < 5
+    telegram_status = "not_triggered"
+    if approved:
+        telegram_status = "; ".join(f"{p['symbol']}:{p.get('telegram_delivery', 'unknown')}" for p in approved)
+
     if (
-        (is_weekday and now_alg.hour == 6 and now_alg.minute <= 45 and not state["sent_morning_brief"] and not dry_run)
+        (is_weekday and 6 <= now_alg.hour <= 9 and not state["sent_morning_brief"] and not dry_run)
         or send_brief_now
     ):
         if bot_token and chat_id:
             brief = _format_briefing_message(now_alg, clean_agents, news_msg)
-            send_telegram_text(bot_token, chat_id, brief)
+            ok_tg, info_tg = send_telegram_text(bot_token, chat_id, brief)
+            telegram_status = f"briefing({'ok' if ok_tg else 'fail'}:{info_tg})"
+            print(f"[Telegram Briefing] {telegram_status}")
+        else:
+            telegram_status = "briefing(missing_credentials)"
         if not send_brief_now:
             state["sent_morning_brief"] = True
 
@@ -1032,11 +1045,13 @@ def evaluate_once(
         and not dry_run
     ):
         if bot_token and chat_id:
-            send_telegram_text(
+            ok_tg, info_tg = send_telegram_text(
                 bot_token,
                 chat_id,
-                "ManagerAgent Summary (18:00): No high-consensus setup today across 5 Market Agents. No trade.",
+                "ManagerAgent Summary (18:00): No high-consensus setup today across 5 Market Agents (162 strategies). No trade.",
             )
+            telegram_status = f"eod_summary({'ok' if ok_tg else 'fail'}:{info_tg})"
+            print(f"[Telegram EOD] {telegram_status}")
         state["sent_no_setup_msg"] = True
 
     save_state(state)
@@ -1044,14 +1059,15 @@ def evaluate_once(
     gold = clean_agents.get("XAUUSD", {})
     summary = {
         "now_algiers": now_alg.strftime("%Y-%m-%d %H:%M:%S"),
-        "architecture": "5 Specialist Market Agents (15 Strategies each) -> 1 ManagerAgent",
-        "window_algiers": "06:00-18:00",
+        "architecture": "5 Specialist Market Agents (Gold: 50 Strategies | EURUSD/GBPUSD/US100/BTCUSD: 28 each = 162 Total) -> 1 ManagerAgent",
+        "window_algiers": "08:00-18:00",
         "news_blocked": news_blocked,
         "news_status": news_msg,
         "alerts_today": state["alerts_today"],
         "losses_today": state["losses_today"],
         "realized_pnl": state["realized_pnl"],
         "approved_count_this_scan": len(approved),
+        "telegram_status": telegram_status,
         "agents": clean_agents,
         "close_price": gold.get("close_price"),
         "data_source": gold.get("data_source"),
@@ -1144,10 +1160,11 @@ def _render_dashboard_html(st: dict | None) -> str:
             if a.get("error"):
                 rows_html.append(f"<tr><td><b>{a.get('agent', sym)}</b></td><td colspan='6'>Error: {a['error']}</td></tr>")
             else:
+                tot = a.get("total_strategies", 50 if sym == "XAUUSD" else 28)
                 agreed_txt = ", ".join(s.split("_", 1)[1] for s in a.get("agreed_strategies", [])[:4]) or "-"
                 rows_html.append(
                     f"<tr><td><b>{a['agent']}</b></td><td>{a['close_price']}</td>"
-                    f"<td>BUY {a['buy_votes']}/15 | SELL {a['sell_votes']}/15</td>"
+                    f"<td>BUY {a['buy_votes']}/{tot} | SELL {a['sell_votes']}/{tot}</td>"
                     f"<td>{a['rsi14']}</td><td>{a['adx']}</td><td>{agreed_txt}</td>"
                     f"<td><b>{a.get('manager_decision', 'WAIT')}</b></td></tr>"
                 )
@@ -1156,17 +1173,17 @@ def _render_dashboard_html(st: dict | None) -> str:
             f"<b>News:</b> {st['news_status']} | "
             f"<b>Alerts:</b> {st['alerts_today']}/2 | <b>Losses:</b> {st['losses_today']}/2 | "
             f"<b>PnL:</b> ${st['realized_pnl']:.2f}</p>"
-            f"<table><tr><th>Specialist Agent</th><th>Price</th><th>15-Strategy Vote</th><th>RSI14</th><th>ADX</th><th>Top Agreed</th><th>ManagerAgent Decision</th></tr>"
+            f"<table><tr><th>Specialist Agent</th><th>Price</th><th>Strategy Consensus Vote</th><th>RSI14</th><th>ADX</th><th>Top Agreed</th><th>ManagerAgent Decision</th></tr>"
             f"{''.join(rows_html)}</table>"
         )
     return (
         "<!doctype html><html><head><meta charset='utf-8'>"
-        "<title>Multi-Agent Trading Desk (5 Agents -> ManagerAgent)</title>"
+        "<title>Multi-Agent Trading Desk (162 Strategies -> ManagerAgent)</title>"
         "<style>body{font-family:system-ui,sans-serif;background:#0e121a;color:#e5e7eb;padding:24px;max-width:1100px;margin:auto;}"
         "table{width:100%;border-collapse:collapse;margin:16px 0;}th,td{border:1px solid #2d3e58;padding:8px;text-align:left;font-size:13px;}"
         "th{background:#161d2b;color:#38bdf8;}a{color:#38bdf8;}</style></head><body>"
-        "<h2>Multi-Agent Trading Desk: 5 Market Agents (15 Strategies Each) -> ManagerAgent</h2>"
-        "<p>FTM/FTMO $5K Rules | Manual Entry Only | 06:00-18:00 Algiers Time | Min 8/15 Consensus | $25 Risk / $50 Reward</p>"
+        "<h2>Multi-Agent Trading Desk: Gold (50 Strategies) + 4 Markets (28 Each) -> ManagerAgent</h2>"
+        "<p>FTM/FTMO $5K Rules | Manual Entry Only | 08:00-18:00 Algiers Time | Calibrated Consensus (Gold 26/50, FX 14/28, US100 16/28, BTC 18/28) | $25 Risk / $50 Reward</p>"
         f"{body}"
         "<p><a href='/scan'>Trigger /scan</a> | <a href='/scan-sync'>Sync /scan-sync</a> | "
         "<a href='/test-telegram'>Send Telegram Briefing</a> | <a href='/health'>/health</a></p>"

@@ -1,27 +1,33 @@
-name: Gold London Retest 24/7 Cloud Scanner
+name: Render Keep-Alive & Multi-Agent Scanner Trigger
 
 on:
   schedule:
-    # Runs Monday-Friday at 07:55 UTC = 08:55 Algiers Time (GMT+1)
-    - cron: "55 7 * * 1-5"
+    # Morning briefing wake-up at 06:00 Algiers Time (05:00 UTC), Monday-Friday
+    - cron: '0 5 * * 1-5'
+    # Keep Render awake & trigger M15 scans every 10 min during 08:00-18:59 Algiers Time (07:00-17:59 UTC), Mon-Fri
+    # Billed budget: ~1,474 min/month (safely under GitHub's 2,000 free private-repo min/month)
+    - cron: '*/10 7-17 * * 1-5'
   workflow_dispatch:
 
+concurrency:
+  group: render-keepalive-scanner
+  cancel-in-progress: false
+
 jobs:
-  london-session-scanner:
+  wake-and-scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 210
+    timeout-minutes: 3
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Run Gold London Retest Scanner (09:00-12:00 Algiers Time)
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - name: Wake Render Service (/health with 95s cold-start tolerance)
         run: |
-          python cloud_scanner.py --session-loop
+          echo "Waking Render service at $(date -u)..."
+          curl -fsS --max-time 95 --retry 2 --retry-delay 5 \
+            "https://gold-london-retest-gs4k.onrender.com/health"
+          echo ""
+
+      - name: Trigger Multi-Agent Market Scan (/scan-sync)
+        run: |
+          echo "Triggering 5-Agent (162-strategy) scan..."
+          curl -fsS --max-time 50 --retry 1 --retry-delay 3 \
+            "https://gold-london-retest-gs4k.onrender.com/scan-sync" | head -c 1200
+          echo ""
