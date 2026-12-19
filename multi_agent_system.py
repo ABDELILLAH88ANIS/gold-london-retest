@@ -976,17 +976,11 @@ class ManagerAgent:
             clean_names = [s.split("_", 1)[1].replace("_", " ") for s in prop["agreed_strategies"]]
 
             tg_msg = (
-                f"[MANAGER APPROVED] {sym} - {prop['proposed_dir']}\n"
-                f"Agent: {prop['agent']} -> ManagerAgent ({agree_n}/{tot_s} Strategies | {prop['confidence_pct']:.0f}%)\n"
-                f"Top Agreed: {', '.join(clean_names[:8])}\n"
-                f"Entry: {prop['entry']:.{digits}f}\n"
-                f"Stop Loss: {prop['sl']:.{digits}f}\n"
-                f"TP1 (50% + Move SL to BE): {prop['tp1']:.{digits}f} (1:1)\n"
-                f"TP2 (50% Final): {prop['tp2']:.{digits}f} (1:2)\n"
-                f"Lot: {lot:.2f} | Risk: ${risk} | Reward: ${reward}\n"
-                f"ADX: {prop['adx']} | RSI: {prop['rsi14']} | News: {news_msg}\n"
-                f"Time: {bar_dt.strftime('%H:%M')} Algiers Time\n"
-                "Confirm in MT5 manually. Trade duration must be > 5 minutes."
+                f"market : {sym} {prop['proposed_dir']} at {prop['entry']:.{digits}f}\n"
+                f"sl : {prop['sl']:.{digits}f}\n"
+                f"tp1 : {prop['tp1']:.{digits}f}\n"
+                f"tp2 : {prop['tp2']:.{digits}f}\n"
+                f"lot : {lot:.2f}"
             )
 
             prop["lot"] = lot
