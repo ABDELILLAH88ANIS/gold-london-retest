@@ -201,23 +201,23 @@ MARKET_SPECS: dict[str, dict] = {
         "feeds": [("yahoo", "NVDA")],
     },
     "BTCUSD": {
-        "label": "Bitcoin (BTCUSD)",
+        "label": "Bitcoin (BTCUSD - 24/7)",
         "digits": 2,
         "asia_start_h": 0,
         "asia_end_h": 6,
-        "min_asia_w": 600.0,
-        "max_asia_w": 2000.0,
-        "min_breakout_body": 40.0,
-        "retest_tol": 200.0,
-        "sl_zone_depth": 200.0,
+        "min_asia_w": 350.0,
+        "max_asia_w": 2200.0,
+        "min_breakout_body": 35.0,
+        "retest_tol": 160.0,
+        "sl_zone_depth": 160.0,
         "max_candle": 600.0,
-        "sl_buffer": 60.0,
-        "sl_min": 400.0,
-        "sl_max": 900.0,
-        "rsi_buy_max": 62.0,
-        "rsi_sell_min": 38.0,
+        "sl_buffer": 45.0,
+        "sl_min": 250.0,
+        "sl_max": 700.0,
+        "rsi_buy_max": 66.0,
+        "rsi_sell_min": 34.0,
         "contract_val": 1.0,
-        "max_lot": 0.06,
+        "max_lot": 0.10,
         "lot_step": 0.01,
         "feeds": [("okx", "BTC-USDT"), ("yahoo", "BTC-USD"), ("binance", "BTCUSDT")],
     },
@@ -966,7 +966,7 @@ def _format_briefing_message(now_alg: datetime.datetime, agents_res: dict, news_
         f"4-AGENT DESK BRIEFING ({now_alg.strftime('%Y-%m-%d %H:%M')} Algiers)",
         "Pipeline: 1.MarketWatcher -> 2.StrategyScout -> 3.CautiousRisk -> 4.ChiefExpert",
         f"9 Markets ({total_all} Strategies: Sweep + Orderflow + Market Structure)",
-        f"Sessions: Asia (01-07) | London (08-13) | US AM (14-17) | US PM (17-22)",
+        f"Sessions: Asia (01-07) | London (08-13) | US AM (14-17) | US PM (17-22) | BTC 24/7",
         f"Risk: <=$25/trade | Max 1/Session | Stop -$50 | News: {news_msg}",
         "",
     ]
@@ -990,48 +990,49 @@ def _format_briefing_message(now_alg: datetime.datetime, agents_res: dict, news_
 
 
 def _resolve_active_signals(proposals: dict[str, dict], state: dict) -> None:
-    """Track open approved signals against latest price to enforce -$50 daily stop and +$80 cap."""
+    """Track open approved signals using full candle High/Low to enforce -$50 daily stop and +$80 cap accurately."""
     for sig in state.get("active_signals", []):
         if sig.get("resolved"):
             continue
         prop = proposals.get(sig["symbol"])
         if not prop or prop.get("error"):
             continue
-        p = prop["close_price"]
+        p_hi = prop.get("bar_high", prop["close_price"])
+        p_lo = prop.get("bar_low", prop["close_price"])
         if sig["dir"] == "BUY":
             if not sig.get("hit_tp1"):
-                if p <= sig["sl"]:
+                if p_lo <= sig["sl"]:
                     sig["resolved"] = True
                     state["losses_today"] += 1
                     state["realized_pnl"] -= 25.0
-                elif p >= sig["tp"]:
+                elif p_hi >= sig["tp"]:
                     sig["resolved"] = True
                     state["realized_pnl"] += 37.5
-                elif p >= sig.get("tp1", sig["tp"]):
+                elif p_hi >= sig.get("tp1", sig["tp"]):
                     sig["hit_tp1"] = True
             else:
-                if p <= sig["entry"]:
+                if p_lo <= sig["entry"]:
                     sig["resolved"] = True
                     state["realized_pnl"] += 12.5
-                elif p >= sig["tp"]:
+                elif p_hi >= sig["tp"]:
                     sig["resolved"] = True
                     state["realized_pnl"] += 37.5
         elif sig["dir"] == "SELL":
             if not sig.get("hit_tp1"):
-                if p >= sig["sl"]:
+                if p_hi >= sig["sl"]:
                     sig["resolved"] = True
                     state["losses_today"] += 1
                     state["realized_pnl"] -= 25.0
-                elif p <= sig["tp"]:
+                elif p_lo <= sig["tp"]:
                     sig["resolved"] = True
                     state["realized_pnl"] += 37.5
-                elif p <= sig.get("tp1", sig["tp"]):
+                elif p_lo <= sig.get("tp1", sig["tp"]):
                     sig["hit_tp1"] = True
             else:
-                if p >= sig["entry"]:
+                if p_hi >= sig["entry"]:
                     sig["resolved"] = True
                     state["realized_pnl"] += 12.5
-                elif p <= sig["tp"]:
+                elif p_lo <= sig["tp"]:
                     sig["resolved"] = True
                     state["realized_pnl"] += 37.5
 
@@ -1162,7 +1163,7 @@ def evaluate_once(
     summary = {
         "now_algiers": now_alg.strftime("%Y-%m-%d %H:%M:%S"),
         "architecture": f"4-Agent Pipeline (1.MarketWatcher -> 2.StrategyScout [{total_all_strats} Strategies] -> 3.CautiousRiskGuardian -> 4.ChiefExpertApprover)",
-        "window_algiers": "Asia 01:00-07:00 | London 08:00-13:00 | US AM 14:00-17:00 | US PM 17:00-22:00",
+        "window_algiers": "Asia 01-07 | London 08-13 | US AM 14-17 | US PM 17-22 | BTCUSD 24/7 (Mon-Sun)",
         "news_blocked": news_blocked,
         "news_status": news_msg,
         "alerts_today": state["alerts_today"],
@@ -1223,18 +1224,14 @@ def run_session_loop(strict_mode: bool = False) -> None:
 
 
 def run_daemon(strict_mode: bool = False) -> None:
-    """Continuous 24/5 cloud daemon covering Asia, London, US AM, and US PM sessions (Mon-Fri)."""
-    print("Starting 24/5 Multi-Market 4-Session Cloud Daemon (Asia + London + US AM + US PM)...")
+    """Continuous 24/7 cloud daemon: Mon-Fri all 9 markets across 4 sessions + Sat-Sun 24/7 BTCUSD."""
+    print("Starting 24/7 Multi-Market 4-Agent Cloud Daemon (4 Global Sessions + 24/7 BTCUSD)...")
     while True:
-        now_alg = datetime.datetime.now(ALGIERS_TZ)
-        if now_alg.weekday() < 5:
-            try:
-                _safe_evaluate(strict_mode=strict_mode, status_report=True)
-            except Exception as exc:
-                print(f"[Error] {exc}")
-            time.sleep(seconds_until_next_m15_close(datetime.datetime.now(datetime.timezone.utc)))
-        else:
-            time.sleep(300)
+        try:
+            _safe_evaluate(strict_mode=strict_mode, status_report=True)
+        except Exception as exc:
+            print(f"[Error] {exc}")
+        time.sleep(seconds_until_next_m15_close(datetime.datetime.now(datetime.timezone.utc)))
 
 
 def _trigger_async_scan(strict_mode: bool = False) -> bool:
@@ -1285,7 +1282,7 @@ def _render_dashboard_html(st: dict | None) -> str:
         "table{width:100%;border-collapse:collapse;margin:16px 0;}th,td{border:1px solid #2d3e58;padding:8px;text-align:left;font-size:12px;vertical-align:top;}"
         "th{background:#161d2b;color:#38bdf8;}a{color:#38bdf8;}</style></head><body>"
         "<h2>4-Agent Institutional Desk: 1.MarketWatcher → 2.StrategyScout → 3.CautiousRisk → 4.ChiefExpert</h2>"
-        "<p>9 Markets (363 Strategies: Liquidity Sweep + Orderflow + Market Structure) | Asia + London + US AM + US PM | Manual Entry Only | <=$25 Risk</p>"
+        "<p>9 Markets (363 Strategies: Liquidity Sweep + Orderflow + Market Structure) | Asia + London + US AM + US PM + BTC 24/7 | Manual Entry Only | <=$25 Risk</p>"
         f"{body}"
         "<p><a href='/scan'>Trigger /scan</a> | <a href='/scan-sync'>Sync /scan-sync</a> | "
         "<a href='/test-telegram'>Send Telegram Briefing</a> | <a href='/health'>/health</a></p>"

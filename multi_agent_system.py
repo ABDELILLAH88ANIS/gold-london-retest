@@ -421,9 +421,10 @@ class MarketSpecialistAgent:
         self.agent_name = f"Agent_{symbol}"
         self.spec = spec
 
-    def analyze(self, bars: list[dict], data_src: str, now_alg: datetime.datetime) -> dict:
-        """Evaluate all strategies (50 for XAUUSD, 25 for other markets) on latest closed M15 candle."""
-        bars = enrich_full_indicators(bars)
+    def analyze(self, bars: list[dict], data_src: str, now_alg: datetime.datetime, pre_enriched: bool = False) -> dict:
+        """Evaluate all strategies (59 for XAUUSD, 38 for other markets) on latest closed M15 candle."""
+        if not pre_enriched:
+            bars = enrich_full_indicators(bars)
         idx = len(bars) - 2
         b = bars[idx]
         prev = bars[idx - 1]
@@ -959,6 +960,8 @@ class MarketSpecialistAgent:
             "bar_dt": b["dt"],
             "total_strategies": total_strats,
             "close_price": entry,
+            "bar_high": round(b["h"], digits),
+            "bar_low": round(b["l"], digits),
             "ema20": round(b["ema20"], digits),
             "ema50": round(b["ema50"], digits),
             "rsi14": b["rsi14"],
@@ -1001,11 +1004,17 @@ class Agent1_MarketWatcher:
         "US500":  [(14, 17, "US_AM"), (17, 22, "US_PM")],
         "GER40":  [(9, 13, "LONDON"), (14, 18, "US_AM")],
         "NVDA":   [(15, 18, "US_AM"), (18, 22, "US_PM")],
-        "BTCUSD": [(1, 7, "ASIA"), (8, 13, "LONDON"), (14, 17, "US_AM"), (17, 22, "US_PM")],
+        "BTCUSD": [(0, 6, "BTC_24_7_Q1"), (6, 12, "BTC_24_7_Q2"), (12, 18, "BTC_24_7_Q3"), (18, 24, "BTC_24_7_Q4")],
     }
 
     @classmethod
     def get_active_session(cls, sym: str, bar_dt: datetime.datetime) -> str | None:
+        # BTCUSD trades 24/7 every single day (Mon-Sun, 00:00-23:59)
+        if sym == "BTCUSD":
+            for start_h, end_h, label in cls.MARKET_SESSIONS["BTCUSD"]:
+                if start_h <= bar_dt.hour < end_h:
+                    return label
+            return "BTC_24_7"
         if bar_dt.weekday() >= 5:
             return None
         for start_h, end_h, label in cls.MARKET_SESSIONS.get(sym, [(8, 17, "LONDON")]):
@@ -1057,7 +1066,7 @@ class Agent2_StrategyScout:
         self.scouts = {sym: MarketSpecialistAgent(sym, spec) for sym, spec in market_specs.items()}
 
     def scout_strategies(self, sym: str, watch_report: dict, now_alg: datetime.datetime) -> dict:
-        prop = self.scouts[sym].analyze(watch_report["bars"], watch_report["data_source"], now_alg)
+        prop = self.scouts[sym].analyze(watch_report["bars"], watch_report["data_source"], now_alg, pre_enriched=True)
         of_ms_hits = [k for k in prop["agreed_strategies"] if k.startswith(("54_", "55_", "56_", "57_", "58_", "59_"))]
         prop["agent1_market_watcher"] = watch_report["summary"]
         prop["session"] = watch_report["session"]
@@ -1109,6 +1118,8 @@ class Agent3_CautiousRiskGuardian:
             and (now_alg - bar_dt).total_seconds() <= 2700
         )
         if not in_window:
+            if sym == "BTCUSD":
+                return False, "WAIT: Stale BTCUSD bar (>45m)"
             return False, f"WAIT: Outside {sym} active sessions (Asia/London/US AM+PM)"
         if state.get("stopped_two_losses") or state.get("losses_today", 0) >= 2:
             return False, "RISK VETO: Daily loss limit reached (2 losses / -$50)"
@@ -1118,8 +1129,12 @@ class Agent3_CautiousRiskGuardian:
             return False, f"RISK VETO: Max {self.MAX_ALERTS_PER_DAY} daily alerts reached"
         if session_label in already_alerted_sessions:
             return False, f"RISK VETO: Max 1 alert per session ({session_label}) already taken"
-        if sym in already_alerted_syms:
+        # On weekends (Sat-Sun), BTCUSD can take up to 2 trades/day (1 per 6h block); weekdays max 1/symbol/day
+        is_weekend_btc = sym == "BTCUSD" and bar_dt.weekday() >= 5
+        if sym in already_alerted_syms and not is_weekend_btc:
             return False, f"RISK VETO: Max 1 trade/day on {sym} already taken"
+        if is_weekend_btc and (state.get("alerts_today", 0) + approved_so_far >= 2):
+            return False, "RISK VETO: Max 2 weekend BTCUSD alerts reached"
         if news_blocked:
             return False, f"RISK VETO: High-Impact News window ({news_msg})"
         if state.get("last_alert_bar_by_sym", {}).get(sym) == prop["closed_bar_ts"]:
@@ -1184,8 +1199,8 @@ class Agent4_ChiefExpertApprover:
             return False, f"EXPERT REJECT [{sess}]: Insufficient consensus ({agree_n}/{tot_s} vs {oppose_n}/{tot_s} oppose)"
         if not prop["has_structural_trigger"]:
             return False, "EXPERT REJECT: Missing structural price-action / sweep / BOS trigger"
-        # For US100, Indices, Nvidia & Gold: require Orderflow, Market Structure, or Liquidity Sweep confirmation
-        if sym in ("US100", "US30", "US500", "GER40", "NVDA", "XAUUSD"):
+        # For US100, Indices, Nvidia, Gold & BTCUSD: require Orderflow, Market Structure, or Liquidity Sweep confirmation
+        if sym in ("US100", "US30", "US500", "GER40", "NVDA", "XAUUSD", "BTCUSD"):
             if not (prop.get("has_of_ms_alignment") or prop.get("has_liquidity_sweep")):
                 return False, "EXPERT REJECT: No Orderflow/Market Structure/Liquidity Sweep confirmation"
         # Reject if Orderflow and Market Structure BOTH directly contradict the trade direction
