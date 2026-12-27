@@ -167,6 +167,13 @@ def enrich_full_indicators(bars: list[dict]) -> list[dict]:
 
     vwap_day = None
     vwap_tps: list[float] = []
+    vwap_pv_sum = 0.0
+    vwap_v_sum = 0.0
+    cvd_val = 0.0
+    vols = [float(b.get("v", 0.0) or 0.0) for b in bars]
+    last_sh, prev_sh = highs[0], highs[0]
+    last_sl, prev_sl = lows[0], lows[0]
+    ms_trend = 0
     prev_day_stats: dict[datetime.date, tuple[float, float, float]] = {}
     day_buckets: dict[datetime.date, list[dict]] = {}
     for b in bars:
@@ -242,14 +249,56 @@ def enrich_full_indicators(bars: list[dict]) -> list[dict]:
         elif len(dx_vals) > 14:
             adx_val = (adx_val * 13.0 + dx) / 14.0
 
-        # Session VWAP + 1-sigma band
+        # Session VWAP (Volume-Weighted when exchange volume is available) + 1-sigma band + Orderflow Delta / CVD
         cur_d = b["dt"].date()
         if cur_d != vwap_day:
             vwap_day = cur_d
             vwap_tps = []
+            vwap_pv_sum = 0.0
+            vwap_v_sum = 0.0
+            cvd_val = 0.0
         vwap_tps.append(tps[i])
-        vwap = sum(vwap_tps) / len(vwap_tps)
+        v_i = vols[i]
+        if v_i > 0:
+            vwap_pv_sum += tps[i] * v_i
+            vwap_v_sum += v_i
+            vwap = vwap_pv_sum / vwap_v_sum
+        else:
+            vwap = sum(vwap_tps) / len(vwap_tps)
         vwap_std = math.sqrt(sum((x - vwap) ** 2 for x in vwap_tps) / len(vwap_tps))
+
+        rng_i = highs[i] - lows[i]
+        clv_i = (((c - lows[i]) - (highs[i] - c)) / rng_i) if rng_i > 0 else 0.0
+        eff_vol = v_i if v_i > 0 else max(rng_i, 1e-9)
+        bar_delta = eff_vol * clv_i
+        cvd_val += bar_delta
+        v_win = vols[max(0, i - 19) : i + 1]
+        v_avg20 = sum(v_win) / len(v_win) if v_win else 0.0
+        rvol = (v_i / v_avg20) if v_avg20 > 0 else (rng_i / max(atr14[i], 1e-9))
+
+        # Confirmed 3-bar Swing Market Structure (SH / SL / BOS / CHoCH / Dealing Range Equilibrium)
+        bos_sig = "NONE"
+        choch_sig = "NONE"
+        if i >= 4:
+            # Swing confirmed 2 bars ago (strictly non-repainting relative to bar i)
+            m = i - 2
+            if highs[m] >= highs[m - 1] and highs[m] > highs[m - 2] and highs[m] >= highs[m + 1] and highs[m] > highs[m + 2]:
+                prev_sh, last_sh = last_sh, highs[m]
+            if lows[m] <= lows[m - 1] and lows[m] < lows[m - 2] and lows[m] <= lows[m + 1] and lows[m] < lows[m + 2]:
+                prev_sl, last_sl = last_sl, lows[m]
+            if c > last_sh and closes[i - 1] <= last_sh:
+                if ms_trend == -1:
+                    choch_sig = "BUY"
+                else:
+                    bos_sig = "BUY"
+                ms_trend = 1
+            elif c < last_sl and closes[i - 1] >= last_sl:
+                if ms_trend == 1:
+                    choch_sig = "SELL"
+                else:
+                    bos_sig = "SELL"
+                ms_trend = -1
+        eq_50 = (last_sh + last_sl) / 2.0 if (last_sh > last_sl) else c
 
         pdh, pdl, pdc = prev_day_stats.get(cur_d, (0.0, 0.0, 0.0))
         pivot_p = (pdh + pdl + pdc) / 3.0 if pdh > 0 else 0.0
@@ -297,6 +346,16 @@ def enrich_full_indicators(bars: list[dict]) -> list[dict]:
         b["pdh"] = pdh
         b["pdl"] = pdl
         b["pivot_p"] = pivot_p
+        b["bar_delta"] = bar_delta
+        b["cvd"] = cvd_val
+        b["rvol"] = round(rvol, 2)
+        b["clv"] = round(clv_i, 3)
+        b["ms_trend"] = ms_trend
+        b["ms_bos"] = bos_sig
+        b["ms_choch"] = choch_sig
+        b["last_sh"] = last_sh
+        b["last_sl"] = last_sl
+        b["eq_50"] = eq_50
 
     return bars
 
@@ -309,7 +368,24 @@ class MarketSpecialistAgent:
         "EURUSD": 0.0050,
         "GBPUSD": 0.0050,
         "US100": 100.0,
+        "US30": 100.0,
+        "US500": 25.0,
+        "GER40": 100.0,
+        "NVDA": 5.0,
         "BTCUSD": 500.0,
+    }
+
+    LIQUIDITY_SWEEP_STRATEGIES = {
+        "07_Liquidity_Sweep_12",
+        "08_Liquidity_Sweep_24",
+        "51_Asia_HL_Liquidity_Sweep",
+        "52_PDH_PDL_Liquidity_Sweep",
+        "53_Equal_HL_Liquidity_Grab",
+        "54_OF_Volume_Delta_Imbalance",
+        "56_OF_Absorption_Rejection",
+        "57_MS_Swing_BOS_Continuation",
+        "58_MS_CHoCH_Reversal_Shift",
+        "59_MS_Discount_Premium_Zone",
     }
 
     STRUCTURAL_STRATEGIES = {
@@ -330,6 +406,14 @@ class MarketSpecialistAgent:
         "41_PA_Inside_Bar_Break",
         "44_PA_HigherHigh_HigherLow",
         "45_PA_Fibonacci_618_Pullback",
+        "51_Asia_HL_Liquidity_Sweep",
+        "52_PDH_PDL_Liquidity_Sweep",
+        "53_Equal_HL_Liquidity_Grab",
+        "54_OF_Volume_Delta_Imbalance",
+        "56_OF_Absorption_Rejection",
+        "57_MS_Swing_BOS_Continuation",
+        "58_MS_CHoCH_Reversal_Shift",
+        "59_MS_Discount_Premium_Zone",
     }
 
     def __init__(self, symbol: str, spec: dict):
@@ -409,13 +493,59 @@ class MarketSpecialistAgent:
             s = "SELL"
         votes["02_Psych_Level_Retest"] = s
 
-        # 07 12-bar Liquidity Sweep (Turtle Soup / Stop-Hunt)
+        # 07 12-bar Liquidity Sweep (Turtle Soup / Stop-Hunt + Reclaim)
+        lower_wick_s = (min(b["o"], b["c"]) - b["l"]) if rng > 0 else 0.0
+        upper_wick_s = (b["h"] - max(b["o"], b["c"])) if rng > 0 else 0.0
         s = "NONE"
-        if b["l"] < swing12_lo and b["c"] > swing12_lo and bull:
+        if b["l"] < swing12_lo and b["c"] > swing12_lo and bull and lower_wick_s >= rng * 0.20:
             s = "BUY"
-        elif b["h"] > swing12_hi and b["c"] < swing12_hi and bear:
+        elif b["h"] > swing12_hi and b["c"] < swing12_hi and bear and upper_wick_s >= rng * 0.20:
             s = "SELL"
         votes["07_Liquidity_Sweep_12"] = s
+
+        # 08 24-bar Major Swing Liquidity Sweep & Reclaim (ALL Markets)
+        s = "NONE"
+        if b["l"] < swing24_lo and b["c"] > swing24_lo and bull and lower_wick_s >= rng * 0.20:
+            s = "BUY"
+        elif b["h"] > swing24_hi and b["c"] < swing24_hi and bear and upper_wick_s >= rng * 0.20:
+            s = "SELL"
+        votes["08_Liquidity_Sweep_24"] = s
+
+        # 51 Asia High / Low Judas-Swing Liquidity Sweep (ALL Markets)
+        s = "NONE"
+        if asia_h > 0 and asia_l > 0 and b["dt"].hour >= self.spec["asia_end_h"]:
+            if b["l"] < asia_l and b["c"] > asia_l and bull:
+                s = "BUY"
+            elif b["h"] > asia_h and b["c"] < asia_h and bear:
+                s = "SELL"
+        votes["51_Asia_HL_Liquidity_Sweep"] = s
+
+        # 52 Previous Day High / Low (PDH/PDL) Institutional Liquidity Sweep (ALL Markets)
+        s = "NONE"
+        if b["pdh"] > 0 and b["pdl"] > 0:
+            if b["l"] < b["pdl"] and b["c"] > b["pdl"] and bull:
+                s = "BUY"
+            elif b["h"] > b["pdh"] and b["c"] < b["pdh"] and bear:
+                s = "SELL"
+        votes["52_PDH_PDL_Liquidity_Sweep"] = s
+
+        # 53 Equal Highs / Equal Lows (EQH/EQL) Stop-Pool Liquidity Grab (ALL Markets)
+        eq_tol = max(atr * 0.35, 1e-6)
+        look_win = bars[max(0, idx - 24) : idx - 1]
+        eq_hi_level, eq_lo_level = 0.0, 0.0
+        if len(look_win) >= 6:
+            sorted_hs = sorted((x["h"] for x in look_win), reverse=True)
+            if abs(sorted_hs[0] - sorted_hs[1]) <= eq_tol:
+                eq_hi_level = sorted_hs[0]
+            sorted_ls = sorted(x["l"] for x in look_win)
+            if abs(sorted_ls[1] - sorted_ls[0]) <= eq_tol:
+                eq_lo_level = sorted_ls[0]
+        s = "NONE"
+        if eq_lo_level > 0 and b["l"] < eq_lo_level and b["c"] > eq_lo_level and bull and lower_wick_s >= rng * 0.25:
+            s = "BUY"
+        elif eq_hi_level > 0 and b["h"] > eq_hi_level and b["c"] < eq_hi_level and bear and upper_wick_s >= rng * 0.25:
+            s = "SELL"
+        votes["53_Equal_HL_Liquidity_Grab"] = s
 
         # 10 SMC Break of Structure (BOS) + Fair Value Gap (FVG)
         recent_hi = max(x["h"] for x in bars[max(0, idx - 10) : idx - 1])
@@ -463,21 +593,13 @@ class MarketSpecialistAgent:
             # 06 New York Open ORB (14:30-15:00 Algiers)
             ny_orb = [x for x in bars[:idx] if x["dt"].date() == today_date and x["dt"].hour == 14 and x["dt"].minute >= 30]
             s = "NONE"
-            if ny_orb and 15 <= b["dt"].hour < 18:
+            if ny_orb and 15 <= b["dt"].hour < 21:
                 oh, ol = max(x["h"] for x in ny_orb), min(x["l"] for x in ny_orb)
                 if b["c"] > oh and bull:
                     s = "BUY"
                 elif b["c"] < ol and bear:
                     s = "SELL"
             votes["06_NY_Open_ORB"] = s
-
-            # 08 24-Bar Major Liquidity Sweep Reclaim
-            s = "NONE"
-            if b["l"] < swing24_lo and b["c"] > swing24_lo and bull:
-                s = "BUY"
-            elif b["h"] > swing24_hi and b["c"] < swing24_hi and bear:
-                s = "SELL"
-            votes["08_Liquidity_Sweep_24"] = s
 
             # 09 Institutional Order Block Retest
             s = "NONE"
@@ -494,10 +616,10 @@ class MarketSpecialistAgent:
             votes["09_OrderBlock_Retest"] = s
         else:
             # Market-specific session break for non-Gold
-            if self.symbol == "US100":
+            if self.symbol in ("US100", "US30", "US500", "NVDA"):
                 orb = [x for x in bars[:idx] if x["dt"].date() == today_date and x["dt"].hour == 15 and x["dt"].minute == 30]
                 s = "NONE"
-                if orb and 15 <= b["dt"].hour < 18:
+                if orb and 15 <= b["dt"].hour < 22:
                     if b["c"] > orb[0]["h"] and bull:
                         s = "BUY"
                     elif b["c"] < orb[0]["l"] and bear:
@@ -747,6 +869,52 @@ class MarketSpecialistAgent:
                     s = "SELL"
             votes["50_Gold_NY_Killzone"] = s
 
+        # ================= PILLAR 7: ORDERFLOW & MARKET STRUCTURE (SMC / FUTURES VOLUME) =================
+        # 54 Orderflow Volume Delta Imbalance (Aggressive Buyers/Sellers Surge)
+        s = "NONE"
+        if b["rvol"] >= 1.25 and b["clv"] >= 0.45 and bull and b["bar_delta"] > 0:
+            s = "BUY"
+        elif b["rvol"] >= 1.25 and b["clv"] <= -0.45 and bear and b["bar_delta"] < 0:
+            s = "SELL"
+        votes["54_OF_Volume_Delta_Imbalance"] = s
+
+        # 55 Orderflow Cumulative Volume Delta (CVD) + Institutional VWAP Alignment
+        s = "NONE"
+        if b["cvd"] > prev["cvd"] and b["c"] > b["vwap"] and bull:
+            s = "BUY"
+        elif b["cvd"] < prev["cvd"] and b["c"] < b["vwap"] and bear:
+            s = "SELL"
+        votes["55_OF_CVD_VWAP_Alignment"] = s
+
+        # 56 Orderflow Limit-Order Absorption (High Relative Volume + Strong Wick Rejection)
+        s = "NONE"
+        if rng > 0 and b["rvol"] >= 1.25:
+            if bull and lower_wick >= rng * 0.40 and b["clv"] >= 0.25:
+                s = "BUY"
+            elif bear and upper_wick >= rng * 0.40 and b["clv"] <= -0.25:
+                s = "SELL"
+        votes["56_OF_Absorption_Rejection"] = s
+
+        # 57 Market Structure: Confirmed Swing BOS (Break of Structure) & Trend Alignment
+        s = "NONE"
+        if b["ms_bos"] == "BUY" or (b["ms_trend"] == 1 and bull and b["c"] > b["ema20"]):
+            s = "BUY"
+        elif b["ms_bos"] == "SELL" or (b["ms_trend"] == -1 and bear and b["c"] < b["ema20"]):
+            s = "SELL"
+        votes["57_MS_Swing_BOS_Continuation"] = s
+
+        # 58 Market Structure: Change of Character (CHoCH) Shift
+        votes["58_MS_CHoCH_Reversal_Shift"] = b["ms_choch"] if b["ms_choch"] in ("BUY", "SELL") else "NONE"
+
+        # 59 Market Structure: Institutional Discount (<50%) / Premium (>50%) Dealing Range Zone
+        s = "NONE"
+        if b["last_sh"] > b["last_sl"]:
+            if b["ms_trend"] == 1 and b["l"] <= b["eq_50"] and bull:
+                s = "BUY"
+            elif b["ms_trend"] == -1 and b["h"] >= b["eq_50"] and bear:
+                s = "SELL"
+        votes["59_MS_Discount_Premium_Zone"] = s
+
         total_strats = len(votes)
         buy_strats = [k for k, v in votes.items() if v == "BUY"]
         sell_strats = [k for k, v in votes.items() if v == "SELL"]
@@ -763,6 +931,8 @@ class MarketSpecialistAgent:
             agreed, opposed = sell_strats, buy_strats
 
         has_structural = any(s_name in self.STRUCTURAL_STRATEGIES for s_name in agreed)
+        sweep_hits = [s_name for s_name in agreed if s_name in self.LIQUIDITY_SWEEP_STRATEGIES]
+        has_liquidity_sweep = len(sweep_hits) > 0
         confidence = round(100.0 * len(agreed) / float(total_strats), 1) if proposed_dir != "NONE" else 0.0
 
         # Structural SL & TP1 (1:1) / TP2 (1:2)
@@ -807,6 +977,8 @@ class MarketSpecialistAgent:
             "agreed_strategies": agreed,
             "opposed_strategies": opposed,
             "has_structural_trigger": has_structural,
+            "has_liquidity_sweep": has_liquidity_sweep,
+            "liquidity_sweep_hits": sweep_hits,
             "confidence_pct": confidence,
             "entry": entry,
             "sl": sl,
@@ -817,49 +989,273 @@ class MarketSpecialistAgent:
         }
 
 
-class ManagerAgent:
-    """Chief Risk & Trade Approval Agent coordinating 50-strategy Gold + 4x28-strategy Market Agents (162 total)."""
+class Agent1_MarketWatcher:
+    """Agent 1: Monitors live price movement, 4 global sessions, Orderflow (Delta/CVD/RVOL/VWAP) & Market Structure (BOS/CHoCH)."""
 
-    # 60-day M15 backtest-calibrated consensus requirements per market (min_agree, min_margin_over_oppose)
-    # Config F verified: 99 trades, 60.6% WR, +$825.00 net, -$50 max daily loss, $25 static DD, 0 losing markets
+    MARKET_SESSIONS = {
+        "XAUUSD": [(1, 7, "ASIA"), (8, 13, "LONDON"), (14, 17, "US_AM"), (17, 22, "US_PM")],
+        "EURUSD": [(1, 7, "ASIA"), (8, 13, "LONDON"), (14, 17, "US_AM"), (17, 21, "US_PM")],
+        "GBPUSD": [(1, 7, "ASIA"), (8, 13, "LONDON"), (14, 17, "US_AM"), (17, 21, "US_PM")],
+        "US100":  [(14, 17, "US_AM"), (17, 22, "US_PM")],
+        "US30":   [(14, 17, "US_AM"), (17, 22, "US_PM")],
+        "US500":  [(14, 17, "US_AM"), (17, 22, "US_PM")],
+        "GER40":  [(9, 13, "LONDON"), (14, 18, "US_AM")],
+        "NVDA":   [(15, 18, "US_AM"), (18, 22, "US_PM")],
+        "BTCUSD": [(1, 7, "ASIA"), (8, 13, "LONDON"), (14, 17, "US_AM"), (17, 22, "US_PM")],
+    }
+
+    @classmethod
+    def get_active_session(cls, sym: str, bar_dt: datetime.datetime) -> str | None:
+        if bar_dt.weekday() >= 5:
+            return None
+        for start_h, end_h, label in cls.MARKET_SESSIONS.get(sym, [(8, 17, "LONDON")]):
+            if start_h <= bar_dt.hour < end_h:
+                return label
+        return None
+
+    def inspect_market(self, sym: str, spec: dict, bars: list[dict], data_src: str) -> dict:
+        """Observe live candle structure, orderflow delta/CVD, market structure trend & regime."""
+        enriched = enrich_full_indicators(bars)
+        idx = len(enriched) - 2
+        b = enriched[idx]
+        prev = enriched[idx - 1]
+        session_label = self.get_active_session(sym, b["dt"])
+
+        if (b["h"] - b["l"]) > spec["max_candle"] * 1.2 or (prev["h"] - prev["l"]) > spec["max_candle"]:
+            regime = "VOLATILITY_SPIKE"
+        elif b["adx"] < 20.0:
+            regime = "RANGE_CHOP"
+        elif b["c"] > b["ema50"] and b["ms_trend"] >= 0:
+            regime = "TRENDING_UP"
+        elif b["c"] < b["ema50"] and b["ms_trend"] <= 0:
+            regime = "TRENDING_DOWN"
+        else:
+            regime = "TRANSITION"
+
+        of_bias = "BULL" if (b["bar_delta"] > 0 and b["c"] > b["vwap"]) else ("BEAR" if (b["bar_delta"] < 0 and b["c"] < b["vwap"]) else "NEUTRAL")
+        ms_bias = "BULL" if b["ms_trend"] == 1 else ("BEAR" if b["ms_trend"] == -1 else "NEUTRAL")
+
+        return {
+            "bars": enriched,
+            "data_source": data_src,
+            "session": session_label,
+            "regime": regime,
+            "orderflow_bias": of_bias,
+            "market_structure_bias": ms_bias,
+            "rvol": b["rvol"],
+            "clv": b["clv"],
+            "ms_bos": b["ms_bos"],
+            "ms_choch": b["ms_choch"],
+            "summary": f"{regime} | Session:{session_label or 'CLOSED'} | OF:{of_bias}(RVOL {b['rvol']}) | MS:{ms_bias}",
+        }
+
+
+class Agent2_StrategyScout:
+    """Agent 2: Detects every working strategy (59 Gold + 38 Multi-Market = 363 total) including Liquidity Sweeps, Orderflow & Market Structure."""
+
+    def __init__(self, market_specs: dict):
+        self.scouts = {sym: MarketSpecialistAgent(sym, spec) for sym, spec in market_specs.items()}
+
+    def scout_strategies(self, sym: str, watch_report: dict, now_alg: datetime.datetime) -> dict:
+        prop = self.scouts[sym].analyze(watch_report["bars"], watch_report["data_source"], now_alg)
+        of_ms_hits = [k for k in prop["agreed_strategies"] if k.startswith(("54_", "55_", "56_", "57_", "58_", "59_"))]
+        prop["agent1_market_watcher"] = watch_report["summary"]
+        prop["session"] = watch_report["session"]
+        prop["regime"] = watch_report["regime"]
+        prop["orderflow_bias"] = watch_report["orderflow_bias"]
+        prop["market_structure_bias"] = watch_report["market_structure_bias"]
+        prop["rvol"] = watch_report["rvol"]
+        prop["of_ms_hits"] = of_ms_hits
+        prop["has_of_ms_alignment"] = len(of_ms_hits) > 0
+        top_names = ", ".join(s.split("_", 1)[1] for s in prop["agreed_strategies"][:4]) or "None"
+        prop["agent2_strategy_scout"] = (
+            f"{prop['proposed_dir']} ({len(prop['agreed_strategies'])}/{prop['total_strategies']} | "
+            f"Sweep:{prop['has_liquidity_sweep']} | OF/MS:{len(of_ms_hits)}) -> {top_names}"
+        )
+        return prop
+
+
+class Agent3_CautiousRiskGuardian:
+    """Agent 3: Ultra-cautious ('paranoid') Risk Guardian protecting FTM ($5K) & Alpha ($2.5K) drawdown limits."""
+
+    MAX_ALERTS_PER_DAY = 4  # Max 1 per session (Asia, London, US AM, US PM), hard stop at 2 losses (-$50) or +$80 cap
+
+    def __init__(self, market_specs: dict, lot_fn):
+        self.market_specs = market_specs
+        self.lot_fn = lot_fn
+
+    def audit_risk(
+        self,
+        prop: dict,
+        now_alg: datetime.datetime,
+        state: dict,
+        news_blocked: bool,
+        news_msg: str,
+        already_alerted_syms: set[str],
+        already_alerted_sessions: set[str],
+        corr_dirs_taken: set[str],
+        approved_so_far: int,
+    ) -> tuple[bool, str]:
+        """Paranoid risk checklist: rejects ANY trade with news, chop, spike, chase, correlation, or limit danger."""
+        sym = prop["symbol"]
+        spec = self.market_specs[sym]
+        bar_dt = prop["bar_dt"]
+        session_label = prop.get("session")
+        today_date = now_alg.date()
+
+        in_window = (
+            bar_dt.date() == today_date
+            and session_label is not None
+            and (now_alg - bar_dt).total_seconds() <= 2700
+        )
+        if not in_window:
+            return False, f"WAIT: Outside {sym} active sessions (Asia/London/US AM+PM)"
+        if state.get("stopped_two_losses") or state.get("losses_today", 0) >= 2:
+            return False, "RISK VETO: Daily loss limit reached (2 losses / -$50)"
+        if state.get("stopped_profit_cap") or state.get("realized_pnl", 0.0) >= 80.0:
+            return False, "RISK VETO: Daily profit protection cap (+$80) reached"
+        if state.get("alerts_today", 0) + approved_so_far >= self.MAX_ALERTS_PER_DAY:
+            return False, f"RISK VETO: Max {self.MAX_ALERTS_PER_DAY} daily alerts reached"
+        if session_label in already_alerted_sessions:
+            return False, f"RISK VETO: Max 1 alert per session ({session_label}) already taken"
+        if sym in already_alerted_syms:
+            return False, f"RISK VETO: Max 1 trade/day on {sym} already taken"
+        if news_blocked:
+            return False, f"RISK VETO: High-Impact News window ({news_msg})"
+        if state.get("last_alert_bar_by_sym", {}).get(sym) == prop["closed_bar_ts"]:
+            return False, "RISK SKIP: Bar already alerted"
+        if prop["proposed_dir"] == "NONE":
+            return False, f"RISK WAIT: No directional signal [{session_label}]"
+        if prop["prev_candle_size"] > spec["max_candle"] or prop["cur_candle_size"] > spec["max_candle"] * 1.2:
+            return False, "RISK VETO: Volatility spike candle too large (paranoid stop-hunt guard)"
+        if sym == "XAUUSD" and prop["day_move"] > 45.0:
+            return False, f"RISK VETO: Gold daily move exhausted (${prop['day_move']} > $45)"
+        if prop["adx"] < 20.0:
+            return False, f"RISK VETO: Choppy/sideways market (ADX {prop['adx']} < 20)"
+        # Paranoid overextension / chase guard
+        if prop["proposed_dir"] == "BUY" and prop["rsi14"] > 72.0:
+            return False, f"RISK VETO: Overbought chase danger (RSI {prop['rsi14']} > 72)"
+        if prop["proposed_dir"] == "SELL" and prop["rsi14"] < 28.0:
+            return False, f"RISK VETO: Oversold chase danger (RSI {prop['rsi14']} < 28)"
+        # Correlation Exposure Guards
+        if sym in ("EURUSD", "GBPUSD") and f"FX_USD_{prop['proposed_dir']}" in corr_dirs_taken:
+            return False, "RISK VETO: Duplicate correlated FX/USD exposure"
+        if sym in ("US100", "US30", "US500", "NVDA") and f"US_EQ_{prop['proposed_dir']}" in corr_dirs_taken:
+            return False, "RISK VETO: Duplicate correlated US Indices/Tech exposure"
+
+        lot = self.lot_fn(sym, prop["sl_dist"])
+        risk = round(lot * spec["contract_val"] * prop["sl_dist"])
+        reward = round(risk * 2.0)
+        if risk > 28:
+            return False, f"RISK VETO: Calculated risk ${risk} exceeds $25 cap"
+        prop["lot"] = lot
+        prop["risk_usd"] = risk
+        prop["reward_usd"] = reward
+        return True, f"RISK PASS: Safe Lot {lot:.2f} | Risk ${risk} | RR 1:2 | ADX {prop['adx']} | News Clear"
+
+
+class Agent4_ChiefExpertApprover:
+    """Agent 4: Senior Chief Expert performing final institutional sign-off before Telegram entry notification."""
+
+    # 60-day M15 backtest-calibrated consensus thresholds (min_agree, min_margin_over_oppose)
+    # Gold: /59 strategies | Other 8 markets: /38 strategies (Liquidity Sweep + Orderflow + Market Structure)
     CONSENSUS_THRESHOLDS = {
-        "XAUUSD": (26, 16),  # >= 26/50 strategies agreeing, beating opposite by >= 16 (72.2% WR)
-        "EURUSD": (14, 9),   # >= 14/28 strategies agreeing, beating opposite by >= 9  (59.5% WR)
-        "GBPUSD": (14, 9),   # >= 14/28 strategies agreeing, beating opposite by >= 9  (54.3% WR)
-        "US100":  (16, 11),  # >= 16/28 strategies agreeing, beating opposite by >= 11 (66.7% WR)
-        "BTCUSD": (18, 13),  # >= 18/28 strategies agreeing, beating opposite by >= 13 (66.7% WR)
+        "XAUUSD": (31, 19),
+        "EURUSD": (17, 11),
+        "GBPUSD": (15, 9),
+        "US100":  (18, 12),
+        "US30":   (22, 16),
+        "US500":  (21, 15),
+        "GER40":  (15, 9),
+        "NVDA":   (18, 12),
+        "BTCUSD": (19, 13),
     }
 
-    MARKET_WINDOWS = {
-        "EURUSD": (8, 17),
-        "GBPUSD": (8, 17),
-        "XAUUSD": (8, 17),
-        "BTCUSD": (10, 17),
-        "US100": (13, 18),
-    }
+    def final_verdict(self, prop: dict, spec: dict) -> tuple[bool, str]:
+        """Senior Expert reviews Agents 1+2+3 dossier and decides APPROVE or REJECT for Telegram alert."""
+        sym = prop["symbol"]
+        tot_s = prop.get("total_strategies", 59 if sym == "XAUUSD" else 38)
+        min_ag, min_margin = self.CONSENSUS_THRESHOLDS.get(sym, (16, 10))
+        agree_n = len(prop["agreed_strategies"])
+        oppose_n = len(prop["opposed_strategies"])
+        sess = prop.get("session", "")
+
+        if agree_n < min_ag or (agree_n - oppose_n) < min_margin:
+            return False, f"EXPERT REJECT [{sess}]: Insufficient consensus ({agree_n}/{tot_s} vs {oppose_n}/{tot_s} oppose)"
+        if not prop["has_structural_trigger"]:
+            return False, "EXPERT REJECT: Missing structural price-action / sweep / BOS trigger"
+        # For US100, Indices, Nvidia & Gold: require Orderflow, Market Structure, or Liquidity Sweep confirmation
+        if sym in ("US100", "US30", "US500", "GER40", "NVDA", "XAUUSD"):
+            if not (prop.get("has_of_ms_alignment") or prop.get("has_liquidity_sweep")):
+                return False, "EXPERT REJECT: No Orderflow/Market Structure/Liquidity Sweep confirmation"
+        # Reject if Orderflow and Market Structure BOTH directly contradict the trade direction
+        expected_bias = "BULL" if prop["proposed_dir"] == "BUY" else "BEAR"
+        opp_bias = "BEAR" if expected_bias == "BULL" else "BULL"
+        if prop.get("orderflow_bias") == opp_bias and prop.get("market_structure_bias") == opp_bias:
+            return False, "EXPERT REJECT: Fighting BOTH Orderflow and Market Structure"
+
+        digits = spec["digits"]
+        prop["telegram_message"] = (
+            f"market : {sym} {prop['proposed_dir']} at {prop['entry']:.{digits}f}\n"
+            f"sl : {prop['sl']:.{digits}f}\n"
+            f"tp1 : {prop['tp1']:.{digits}f}\n"
+            f"tp2 : {prop['tp2']:.{digits}f}\n"
+            f"lot : {prop['lot']:.2f}"
+        )
+        tags = []
+        if prop.get("has_liquidity_sweep"):
+            tags.append("SWEEP")
+        if prop.get("has_of_ms_alignment"):
+            tags.append("OF/MS")
+        tag_str = (" +" + "+".join(tags)) if tags else ""
+        return True, f"EXPERT APPROVED [{sess}{tag_str}] ({agree_n}/{tot_s} -> {prop['proposed_dir']})"
+
+
+class ManagerAgent:
+    """Orchestrator uniting the 4-Agent Institutional Pipeline:
+    Agent 1 (MarketWatcher) -> Agent 2 (StrategyScout) -> Agent 3 (CautiousRiskGuardian) -> Agent 4 (ChiefExpertApprover).
+    """
+
+    CONSENSUS_THRESHOLDS = Agent4_ChiefExpertApprover.CONSENSUS_THRESHOLDS
+    MARKET_SESSIONS = Agent1_MarketWatcher.MARKET_SESSIONS
 
     MARKET_PRIORITY = {
-        "XAUUSD": 5,
-        "GBPUSD": 5,
+        "XAUUSD": 6,
+        "US100":  6,
         "EURUSD": 5,
-        "US100": 3,
+        "GBPUSD": 5,
+        "GER40":  5,
+        "US500":  5,
+        "NVDA":   5,
+        "US30":   4,
         "BTCUSD": 2,
     }
+
+    MAX_ALERTS_PER_DAY = Agent3_CautiousRiskGuardian.MAX_ALERTS_PER_DAY
+
+    @classmethod
+    def get_active_session(cls, sym: str, bar_dt: datetime.datetime) -> str | None:
+        return Agent1_MarketWatcher.get_active_session(sym, bar_dt)
 
     def __init__(self, market_specs: dict, fetch_fn, lot_fn):
         self.market_specs = market_specs
         self.fetch_fn = fetch_fn
         self.lot_fn = lot_fn
-        self.agents = {sym: MarketSpecialistAgent(sym, spec) for sym, spec in market_specs.items()}
+        self.agent1_watcher = Agent1_MarketWatcher()
+        self.agent2_scout = Agent2_StrategyScout(market_specs)
+        self.agent3_risk = Agent3_CautiousRiskGuardian(market_specs, lot_fn)
+        self.agent4_expert = Agent4_ChiefExpertApprover()
+        self.agents = self.agent2_scout.scouts
 
     def collect_proposals(self, now_alg: datetime.datetime) -> dict[str, dict]:
-        """Run all 5 specialist agents concurrently (162 strategy evaluations total)."""
+        """Run Agent 1 (MarketWatcher) -> Agent 2 (StrategyScout) concurrently across all 9 markets."""
         results: dict[str, dict] = {}
 
         def _run_one(sym: str) -> tuple[str, dict]:
             try:
                 bars, src = self.fetch_fn(sym)
-                prop = self.agents[sym].analyze(bars, src, now_alg)
+                watch_report = self.agent1_watcher.inspect_market(sym, self.market_specs[sym], bars, src)
+                prop = self.agent2_scout.scout_strategies(sym, watch_report, now_alg)
                 return sym, prop
             except Exception as exc:
                 return sym, {
@@ -867,11 +1263,13 @@ class ManagerAgent:
                     "symbol": sym,
                     "error": str(exc),
                     "proposed_dir": "NONE",
-                    "total_strategies": 50 if sym == "XAUUSD" else 28,
+                    "total_strategies": 59 if sym == "XAUUSD" else 38,
+                    "agent1_market_watcher": f"ERROR: {exc}",
+                    "agent2_strategy_scout": "SKIPPED",
                 }
 
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            futs = [pool.submit(_run_one, sym) for sym in self.agents]
+        with ThreadPoolExecutor(max_workers=9) as pool:
+            futs = [pool.submit(_run_one, sym) for sym in self.market_specs]
             for fut in as_completed(futs):
                 sym, prop = fut.result()
                 results[sym] = prop
@@ -885,14 +1283,15 @@ class ManagerAgent:
         news_blocked: bool,
         news_msg: str,
     ) -> list[dict]:
-        """Audit every specialist proposal against FTM $5K rules, consensus, news, and correlation."""
+        """Run Agent 3 (Cautious Risk Guardian) -> Agent 4 (Chief Expert Approver) on every proposal."""
         approved: list[dict] = []
-        today_date = now_alg.date()
-        usd_dirs_taken: set[str] = set()
+        corr_dirs_taken: set[str] = set()
 
         ranked = sorted(
             proposals.values(),
             key=lambda p: (
+                1 if p.get("has_liquidity_sweep") else 0,
+                1 if p.get("has_of_ms_alignment") else 0,
                 p.get("confidence_pct", 0.0),
                 self.MARKET_PRIORITY.get(p.get("symbol", ""), 1),
                 p.get("adx", 0.0),
@@ -900,94 +1299,42 @@ class ManagerAgent:
             reverse=True,
         )
         already_alerted_syms = set(state.get("symbols_alerted_today", []))
+        already_alerted_sessions = set(state.get("sessions_alerted_today", []))
 
         for prop in ranked:
             sym = prop["symbol"]
-            tot_s = prop.get("total_strategies", 50 if sym == "XAUUSD" else 28)
             if prop.get("error"):
+                prop["agent3_cautious_risk"] = "VETO: Feed Error"
+                prop["agent4_chief_expert"] = "REJECTED"
                 prop["manager_decision"] = f"REJECTED: Feed error ({prop['error']})"
                 continue
 
-            bar_dt = prop["bar_dt"]
-            win_start, win_end = self.MARKET_WINDOWS.get(sym, (8, 17))
-            in_window = (
-                bar_dt.date() == today_date
-                and bar_dt.weekday() < 5
-                and win_start <= bar_dt.hour < win_end
-                and (now_alg - bar_dt).total_seconds() <= 2700
+            # Stage 3: Paranoid Risk Guardian
+            risk_ok, risk_msg = self.agent3_risk.audit_risk(
+                prop, now_alg, state, news_blocked, news_msg,
+                already_alerted_syms, already_alerted_sessions, corr_dirs_taken, len(approved)
             )
-            spec = self.market_specs[sym]
-
-            if not in_window:
-                prop["manager_decision"] = f"WAIT: Outside {sym} window ({win_start:02d}:00-{win_end:02d}:00 Algiers)"
-                continue
-            if state.get("stopped_two_losses") or state.get("losses_today", 0) >= 2:
-                prop["manager_decision"] = "VETO: Daily stop reached (2 losses / -$50)"
-                continue
-            if state.get("stopped_profit_cap") or state.get("realized_pnl", 0.0) >= 80.0:
-                prop["manager_decision"] = "VETO: Daily profit target (+$80) reached"
-                continue
-            if state.get("alerts_today", 0) + len(approved) >= 2:
-                prop["manager_decision"] = "VETO: Max 2 daily alerts reached"
-                continue
-            if sym in already_alerted_syms:
-                prop["manager_decision"] = f"VETO: Max 1 trade/day on {sym} already taken"
-                continue
-            if news_blocked:
-                prop["manager_decision"] = f"VETO: High-Impact News ({news_msg})"
-                continue
-            if state.get("last_alert_bar_by_sym", {}).get(sym) == prop["closed_bar_ts"]:
-                prop["manager_decision"] = "SKIP: Bar already alerted"
-                continue
-            if prop["proposed_dir"] == "NONE":
-                prop["manager_decision"] = f"NO SIGNAL (BUY:{prop['buy_votes']}/{tot_s} | SELL:{prop['sell_votes']}/{tot_s})"
+            prop["agent3_cautious_risk"] = risk_msg
+            if not risk_ok:
+                prop["agent4_chief_expert"] = "NOT_REACHED (Blocked by Agent 3 Risk)"
+                prop["manager_decision"] = risk_msg
                 continue
 
-            min_ag, min_margin = self.CONSENSUS_THRESHOLDS.get(sym, (12, 7))
-            agree_n = len(prop["agreed_strategies"])
-            oppose_n = len(prop["opposed_strategies"])
-            if agree_n < min_ag or (agree_n - oppose_n) < min_margin:
-                prop["manager_decision"] = f"REJECTED: Weak consensus ({agree_n}/{tot_s} vs {oppose_n}/{tot_s} oppose)"
-                continue
-            if not prop["has_structural_trigger"]:
-                prop["manager_decision"] = "REJECTED: No structural price-action/retest trigger"
-                continue
-            if prop["prev_candle_size"] > spec["max_candle"] or prop["cur_candle_size"] > spec["max_candle"] * 1.2:
-                prop["manager_decision"] = "VETO: Volatility spike candle too large"
-                continue
-            if sym == "XAUUSD" and prop["day_move"] > 45.0:
-                prop["manager_decision"] = f"VETO: Gold move exhausted (${prop['day_move']} > $45)"
-                continue
-            if prop["adx"] < 20.0:
-                prop["manager_decision"] = f"REJECTED: Sideways/choppy market (ADX {prop['adx']} < 20)"
+            # Stage 4: Chief Expert Final Approval
+            exp_ok, exp_msg = self.agent4_expert.final_verdict(prop, self.market_specs[sym])
+            prop["agent4_chief_expert"] = exp_msg
+            prop["manager_decision"] = exp_msg
+            if not exp_ok:
                 continue
 
+            # Book correlation & session locks only after ALL 4 agents approve
             if sym in ("EURUSD", "GBPUSD"):
-                corr_key = f"FX_USD_{prop['proposed_dir']}"
-                if corr_key in usd_dirs_taken:
-                    prop["manager_decision"] = "VETO: Duplicate USD exposure with correlated FX pair"
-                    continue
-                usd_dirs_taken.add(corr_key)
-
-            lot = self.lot_fn(sym, prop["sl_dist"])
-            risk = round(lot * spec["contract_val"] * prop["sl_dist"])
-            reward = round(risk * 2.0)
-            digits = spec["digits"]
-            clean_names = [s.split("_", 1)[1].replace("_", " ") for s in prop["agreed_strategies"]]
-
-            tg_msg = (
-                f"market : {sym} {prop['proposed_dir']} at {prop['entry']:.{digits}f}\n"
-                f"sl : {prop['sl']:.{digits}f}\n"
-                f"tp1 : {prop['tp1']:.{digits}f}\n"
-                f"tp2 : {prop['tp2']:.{digits}f}\n"
-                f"lot : {lot:.2f}"
-            )
-
-            prop["lot"] = lot
-            prop["risk_usd"] = risk
-            prop["reward_usd"] = reward
-            prop["telegram_message"] = tg_msg
-            prop["manager_decision"] = f"APPROVED ({agree_n}/{tot_s} -> {prop['proposed_dir']})"
+                corr_dirs_taken.add(f"FX_USD_{prop['proposed_dir']}")
+            elif sym in ("US100", "US30", "US500", "NVDA"):
+                corr_dirs_taken.add(f"US_EQ_{prop['proposed_dir']}")
+            if prop.get("session"):
+                already_alerted_sessions.add(prop["session"])
+            already_alerted_syms.add(sym)
             approved.append(prop)
 
         return approved

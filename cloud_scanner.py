@@ -1,10 +1,11 @@
 """
-Gold & Multi-Market London Retest - 24/7 Cloud Scanner
-Scans 5 uncorrelated FTM/FTMO prop-firm markets in the 09:00-12:00 Algiers Time (GMT+1)
-M15 session: XAUUSD, EURUSD, GBPUSD, US100, and BTCUSD.
-Enforces strict account-wide FTM $5,000 rules: manual entry only, $25 risk / $50 reward (1:2 RR),
-max 2 alerts/day across all markets combined, -$50 (2 losses) daily stop, +$80 daily profit cap,
-USD High-Impact News (+/- 60 min) block, morning 09:00 briefing, and 12:00 summary.
+Gold & Multi-Market Institutional Liquidity Sweep & Consensus Scanner (24/5 Cloud)
+Scans 9 markets across ALL 4 global sessions (Asia, London, New York AM, New York PM — Mon-Fri):
+- Metals: XAUUSD (Gold — 53 Strategies)
+- Indices: US100 (Nasdaq), US30 (Dow Jones), US500 (S&P 500), GER40 (DAX)
+- US Tech Stock CFD (FTM): NVDA (Nvidia)
+- Forex & Crypto: EURUSD, GBPUSD, BTCUSD
+Includes a dedicated 5-Strategy Institutional Liquidity Sweep Suite + strict FTM/Alpha risk controls.
 """
 
 import argparse
@@ -99,21 +100,105 @@ MARKET_SPECS: dict[str, dict] = {
         "digits": 2,
         "asia_start_h": 0,
         "asia_end_h": 6,
-        "min_asia_w": 60.0,
-        "max_asia_w": 220.0,
+        "min_asia_w": 50.0,
+        "max_asia_w": 320.0,
         "min_breakout_body": 10.0,
-        "retest_tol": 18.0,
-        "sl_zone_depth": 18.0,
-        "max_candle": 70.0,
+        "retest_tol": 22.0,
+        "sl_zone_depth": 22.0,
+        "max_candle": 95.0,
         "sl_buffer": 10.0,
         "sl_min": 35.0,
-        "sl_max": 70.0,
-        "rsi_buy_max": 62.0,
-        "rsi_sell_min": 38.0,
+        "sl_max": 90.0,
+        "rsi_buy_max": 66.0,
+        "rsi_sell_min": 34.0,
         "contract_val": 1.0,
         "max_lot": 0.70,
         "lot_step": 0.01,
         "feeds": [("yahoo", "NQ=F")],
+    },
+    "US30": {
+        "label": "Dow Jones 30 (US30)",
+        "digits": 2,
+        "asia_start_h": 0,
+        "asia_end_h": 6,
+        "min_asia_w": 50.0,
+        "max_asia_w": 360.0,
+        "min_breakout_body": 10.0,
+        "retest_tol": 22.0,
+        "sl_zone_depth": 22.0,
+        "max_candle": 95.0,
+        "sl_buffer": 10.0,
+        "sl_min": 35.0,
+        "sl_max": 90.0,
+        "rsi_buy_max": 66.0,
+        "rsi_sell_min": 34.0,
+        "contract_val": 1.0,
+        "max_lot": 0.70,
+        "lot_step": 0.01,
+        "feeds": [("yahoo", "YM=F")],
+    },
+    "US500": {
+        "label": "S&P 500 (US500)",
+        "digits": 2,
+        "asia_start_h": 0,
+        "asia_end_h": 6,
+        "min_asia_w": 10.0,
+        "max_asia_w": 65.0,
+        "min_breakout_body": 1.5,
+        "retest_tol": 3.5,
+        "sl_zone_depth": 3.5,
+        "max_candle": 18.0,
+        "sl_buffer": 1.5,
+        "sl_min": 6.0,
+        "sl_max": 16.0,
+        "rsi_buy_max": 66.0,
+        "rsi_sell_min": 34.0,
+        "contract_val": 1.0,
+        "max_lot": 1.00,
+        "lot_step": 0.01,
+        "feeds": [("yahoo", "ES=F")],
+    },
+    "GER40": {
+        "label": "DAX 40 (GER40)",
+        "digits": 2,
+        "asia_start_h": 0,
+        "asia_end_h": 8,
+        "min_asia_w": 35.0,
+        "max_asia_w": 240.0,
+        "min_breakout_body": 8.0,
+        "retest_tol": 16.0,
+        "sl_zone_depth": 16.0,
+        "max_candle": 70.0,
+        "sl_buffer": 8.0,
+        "sl_min": 30.0,
+        "sl_max": 75.0,
+        "rsi_buy_max": 66.0,
+        "rsi_sell_min": 34.0,
+        "contract_val": 1.0,
+        "max_lot": 0.70,
+        "lot_step": 0.01,
+        "feeds": [("yahoo", "^GDAXI")],
+    },
+    "NVDA": {
+        "label": "Nvidia Corp (NVDA - FTM)",
+        "digits": 2,
+        "asia_start_h": 15,
+        "asia_end_h": 16,
+        "min_asia_w": 0.50,
+        "max_asia_w": 6.00,
+        "min_breakout_body": 0.20,
+        "retest_tol": 0.40,
+        "sl_zone_depth": 0.40,
+        "max_candle": 2.20,
+        "sl_buffer": 0.20,
+        "sl_min": 0.80,
+        "sl_max": 2.20,
+        "rsi_buy_max": 68.0,
+        "rsi_sell_min": 32.0,
+        "contract_val": 100.0,
+        "max_lot": 0.25,
+        "lot_step": 0.01,
+        "feeds": [("yahoo", "NVDA")],
     },
     "BTCUSD": {
         "label": "Bitcoin (BTCUSD)",
@@ -206,6 +291,7 @@ def _fetch_okx(inst_id: str) -> tuple[list[dict], str]:
                 "h": float(k[2]),
                 "l": float(k[3]),
                 "c": float(k[4]),
+                "v": float(k[5]) if len(k) > 5 and k[5] else 0.0,
             }
         )
     return compute_indicators(bars), f"OKX_{inst_id}"
@@ -227,6 +313,7 @@ def _fetch_binance(symbol: str) -> tuple[list[dict], str]:
                 "h": float(k[2]),
                 "l": float(k[3]),
                 "c": float(k[4]),
+                "v": float(k[5]) if len(k) > 5 and k[5] else 0.0,
             }
         )
     return compute_indicators(bars), f"BINANCE_{symbol}"
@@ -239,8 +326,9 @@ def _fetch_yahoo(symbol: str) -> tuple[list[dict], str]:
         payload = json.loads(resp.read().decode("utf-8"))
     res = payload["chart"]["result"][0]
     q = res["indicators"]["quote"][0]
+    vols = q.get("volume") or [0.0] * len(res["timestamp"])
     bars = []
-    for t, o, h, l, c in zip(res["timestamp"], q["open"], q["high"], q["low"], q["close"]):
+    for t, o, h, l, c, v in zip(res["timestamp"], q["open"], q["high"], q["low"], q["close"], vols):
         if None in (o, h, l, c):
             continue
         dt = datetime.datetime.fromtimestamp(t, ALGIERS_TZ)
@@ -252,6 +340,7 @@ def _fetch_yahoo(symbol: str) -> tuple[list[dict], str]:
                 "h": float(h),
                 "l": float(l),
                 "c": float(c),
+                "v": float(v) if v is not None else 0.0,
             }
         )
     return compute_indicators(bars), f"YAHOO_{symbol}"
@@ -381,6 +470,7 @@ def load_state(today_key: str) -> dict:
         "sent_no_setup_msg": False,
         "last_alert_bar_by_sym": {},
         "symbols_alerted_today": [],
+        "sessions_alerted_today": [],
         "used_psych_levels": [],
     }
     if os.path.exists(STATE_PATH):
@@ -869,25 +959,33 @@ def evaluate_xau_psych_strategy(
 
 def _format_briefing_message(now_alg: datetime.datetime, agents_res: dict, news_msg: str) -> str:
     total_all = sum(
-        a.get("total_strategies", 50 if sym == "XAUUSD" else 28)
+        a.get("total_strategies", 59 if sym == "XAUUSD" else 38)
         for sym, a in agents_res.items()
     )
     lines = [
-        f"MULTI-AGENT TRADING BRIEFING ({now_alg.strftime('%Y-%m-%d %H:%M')} Algiers)",
-        f"5 Market Agents ({total_all} Strategies: Gold 50 + 4x28) -> ManagerAgent | 08:00-18:00",
-        f"Risk: $25/trade | Max 2/Day (1/Market) | News: {news_msg}",
+        f"4-AGENT DESK BRIEFING ({now_alg.strftime('%Y-%m-%d %H:%M')} Algiers)",
+        "Pipeline: 1.MarketWatcher -> 2.StrategyScout -> 3.CautiousRisk -> 4.ChiefExpert",
+        f"9 Markets ({total_all} Strategies: Sweep + Orderflow + Market Structure)",
+        f"Sessions: Asia (01-07) | London (08-13) | US AM (14-17) | US PM (17-22)",
+        f"Risk: <=$25/trade | Max 1/Session | Stop -$50 | News: {news_msg}",
         "",
     ]
     for sym, a in agents_res.items():
-        tot = a.get("total_strategies", 50 if sym == "XAUUSD" else 28)
+        tot = a.get("total_strategies", 59 if sym == "XAUUSD" else 38)
         if a.get("error"):
-            lines.append(f"• {a['agent']}: Feed error")
+            lines.append(f"• {sym}: Feed error")
         else:
+            tags = []
+            if a.get("has_liquidity_sweep"):
+                tags.append("SWEEP")
+            if a.get("has_of_ms_alignment"):
+                tags.append("OF/MS")
+            t_str = (" [" + "+".join(tags) + "]") if tags else ""
             lines.append(
-                f"• {a['agent']}: {a['close_price']} | BUY {a['buy_votes']}/{tot} SELL {a['sell_votes']}/{tot} | "
-                f"ADX {a['adx']} | {a.get('manager_decision', 'WAIT')}"
+                f"• {sym}: {a['close_price']} | B {a['buy_votes']}/{tot} S {a['sell_votes']}/{tot} | "
+                f"ADX {a['adx']}{t_str} | {a.get('manager_decision', 'WAIT')}"
             )
-    lines.append("\nManual entry only. Trade duration must be > 5 minutes.")
+    lines.append("\nManual entry only. Entry alerts arrive ONLY when Agent 4 (ChiefExpert) approves.")
     return "\n".join(lines)
 
 
@@ -995,6 +1093,9 @@ def evaluate_once(
             state["last_alert_bar_by_sym"][sym] = prop["closed_bar_ts"]
             if sym not in state["symbols_alerted_today"]:
                 state["symbols_alerted_today"].append(sym)
+            sess_lbl = prop.get("session")
+            if sess_lbl and sess_lbl not in state["sessions_alerted_today"]:
+                state["sessions_alerted_today"].append(sess_lbl)
             state["active_signals"].append(
                 {
                     "symbol": sym,
@@ -1039,7 +1140,7 @@ def evaluate_once(
 
     if (
         is_weekday
-        and 18 <= now_alg.hour <= 19
+        and 22 <= now_alg.hour <= 23
         and state["alerts_today"] == 0
         and not state["sent_no_setup_msg"]
         and not dry_run
@@ -1048,7 +1149,7 @@ def evaluate_once(
             ok_tg, info_tg = send_telegram_text(
                 bot_token,
                 chat_id,
-                "ManagerAgent Summary (18:00): No high-consensus setup today across 5 Market Agents (162 strategies). No trade.",
+                "ManagerAgent Summary (22:00): No high-consensus or Liquidity Sweep setup today across 9 Market Agents (Asia/London/US AM+PM). No trade.",
             )
             telegram_status = f"eod_summary({'ok' if ok_tg else 'fail'}:{info_tg})"
             print(f"[Telegram EOD] {telegram_status}")
@@ -1057,10 +1158,11 @@ def evaluate_once(
     save_state(state)
 
     gold = clean_agents.get("XAUUSD", {})
+    total_all_strats = sum(a.get("total_strategies", 59 if s == "XAUUSD" else 38) for s, a in clean_agents.items())
     summary = {
         "now_algiers": now_alg.strftime("%Y-%m-%d %H:%M:%S"),
-        "architecture": "5 Specialist Market Agents (Gold: 50 Strategies | EURUSD/GBPUSD/US100/BTCUSD: 28 each = 162 Total) -> 1 ManagerAgent",
-        "window_algiers": "08:00-18:00",
+        "architecture": f"4-Agent Pipeline (1.MarketWatcher -> 2.StrategyScout [{total_all_strats} Strategies] -> 3.CautiousRiskGuardian -> 4.ChiefExpertApprover)",
+        "window_algiers": "Asia 01:00-07:00 | London 08:00-13:00 | US AM 14:00-17:00 | US PM 17:00-22:00",
         "news_blocked": news_blocked,
         "news_status": news_msg,
         "alerts_today": state["alerts_today"],
@@ -1071,7 +1173,7 @@ def evaluate_once(
         "agents": clean_agents,
         "close_price": gold.get("close_price"),
         "data_source": gold.get("data_source"),
-        "action_note": gold.get("manager_decision", "Scanned 5 Market Agents"),
+        "action_note": gold.get("manager_decision", "Scanned 9 Market Agents"),
     }
     if status_report:
         print(json.dumps(summary, indent=2))
@@ -1121,11 +1223,11 @@ def run_session_loop(strict_mode: bool = False) -> None:
 
 
 def run_daemon(strict_mode: bool = False) -> None:
-    """Continuous 24/7 cloud daemon."""
-    print("Starting 24/7 Multi-Market Retest Cloud Daemon...")
+    """Continuous 24/5 cloud daemon covering Asia, London, US AM, and US PM sessions (Mon-Fri)."""
+    print("Starting 24/5 Multi-Market 4-Session Cloud Daemon (Asia + London + US AM + US PM)...")
     while True:
         now_alg = datetime.datetime.now(ALGIERS_TZ)
-        if now_alg.weekday() < 5 and 5 <= now_alg.hour <= 19:
+        if now_alg.weekday() < 5:
             try:
                 _safe_evaluate(strict_mode=strict_mode, status_report=True)
             except Exception as exc:
@@ -1160,30 +1262,30 @@ def _render_dashboard_html(st: dict | None) -> str:
             if a.get("error"):
                 rows_html.append(f"<tr><td><b>{a.get('agent', sym)}</b></td><td colspan='6'>Error: {a['error']}</td></tr>")
             else:
-                tot = a.get("total_strategies", 50 if sym == "XAUUSD" else 28)
-                agreed_txt = ", ".join(s.split("_", 1)[1] for s in a.get("agreed_strategies", [])[:4]) or "-"
+                tot = a.get("total_strategies", 59 if sym == "XAUUSD" else 38)
                 rows_html.append(
-                    f"<tr><td><b>{a['agent']}</b></td><td>{a['close_price']}</td>"
-                    f"<td>BUY {a['buy_votes']}/{tot} | SELL {a['sell_votes']}/{tot}</td>"
-                    f"<td>{a['rsi14']}</td><td>{a['adx']}</td><td>{agreed_txt}</td>"
-                    f"<td><b>{a.get('manager_decision', 'WAIT')}</b></td></tr>"
+                    f"<tr><td><b>{sym}</b> ({a['close_price']})</td>"
+                    f"<td>{a.get('agent1_market_watcher', '-')}</td>"
+                    f"<td>B {a['buy_votes']}/{tot} | S {a['sell_votes']}/{tot}<br><small>{a.get('agent2_strategy_scout', '-')}</small></td>"
+                    f"<td><small>{a.get('agent3_cautious_risk', '-')}</small></td>"
+                    f"<td><b>{a.get('agent4_chief_expert', a.get('manager_decision', 'WAIT'))}</b></td></tr>"
                 )
         body = (
             f"<p><b>Algiers Time (GMT+1):</b> {st['now_algiers']} | "
             f"<b>News:</b> {st['news_status']} | "
-            f"<b>Alerts:</b> {st['alerts_today']}/2 | <b>Losses:</b> {st['losses_today']}/2 | "
+            f"<b>Alerts:</b> {st['alerts_today']}/4 | <b>Losses:</b> {st['losses_today']}/2 | "
             f"<b>PnL:</b> ${st['realized_pnl']:.2f}</p>"
-            f"<table><tr><th>Specialist Agent</th><th>Price</th><th>Strategy Consensus Vote</th><th>RSI14</th><th>ADX</th><th>Top Agreed</th><th>ManagerAgent Decision</th></tr>"
+            f"<table><tr><th>Market</th><th>Agent 1: MarketWatcher</th><th>Agent 2: StrategyScout</th><th>Agent 3: CautiousRisk</th><th>Agent 4: ChiefExpert</th></tr>"
             f"{''.join(rows_html)}</table>"
         )
     return (
         "<!doctype html><html><head><meta charset='utf-8'>"
-        "<title>Multi-Agent Trading Desk (162 Strategies -> ManagerAgent)</title>"
-        "<style>body{font-family:system-ui,sans-serif;background:#0e121a;color:#e5e7eb;padding:24px;max-width:1100px;margin:auto;}"
-        "table{width:100%;border-collapse:collapse;margin:16px 0;}th,td{border:1px solid #2d3e58;padding:8px;text-align:left;font-size:13px;}"
+        "<title>4-Agent Institutional Trading Desk (9 Markets | 4 Sessions)</title>"
+        "<style>body{font-family:system-ui,sans-serif;background:#0e121a;color:#e5e7eb;padding:24px;max-width:1280px;margin:auto;}"
+        "table{width:100%;border-collapse:collapse;margin:16px 0;}th,td{border:1px solid #2d3e58;padding:8px;text-align:left;font-size:12px;vertical-align:top;}"
         "th{background:#161d2b;color:#38bdf8;}a{color:#38bdf8;}</style></head><body>"
-        "<h2>Multi-Agent Trading Desk: Gold (50 Strategies) + 4 Markets (28 Each) -> ManagerAgent</h2>"
-        "<p>FTM/FTMO $5K Rules | Manual Entry Only | 08:00-18:00 Algiers Time | Calibrated Consensus (Gold 26/50, FX 14/28, US100 16/28, BTC 18/28) | $25 Risk / $50 Reward</p>"
+        "<h2>4-Agent Institutional Desk: 1.MarketWatcher → 2.StrategyScout → 3.CautiousRisk → 4.ChiefExpert</h2>"
+        "<p>9 Markets (363 Strategies: Liquidity Sweep + Orderflow + Market Structure) | Asia + London + US AM + US PM | Manual Entry Only | <=$25 Risk</p>"
         f"{body}"
         "<p><a href='/scan'>Trigger /scan</a> | <a href='/scan-sync'>Sync /scan-sync</a> | "
         "<a href='/test-telegram'>Send Telegram Briefing</a> | <a href='/health'>/health</a></p>"
