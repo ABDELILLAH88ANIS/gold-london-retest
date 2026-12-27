@@ -70,7 +70,7 @@ MARKET_SPECS: dict[str, dict] = {
         "rsi_buy_max": 68.0,
         "rsi_sell_min": 32.0,
         "contract_val": 100000.0,
-        "max_lot": 0.25,
+        "max_lot": 0.60,
         "lot_step": 0.01,
         "feeds": [("yahoo", "EURUSD=X"), ("binance", "EURUSDT")],
     },
@@ -91,7 +91,7 @@ MARKET_SPECS: dict[str, dict] = {
         "rsi_buy_max": 68.0,
         "rsi_sell_min": 32.0,
         "contract_val": 100000.0,
-        "max_lot": 0.25,
+        "max_lot": 0.60,
         "lot_step": 0.01,
         "feeds": [("yahoo", "GBPUSD=X")],
     },
@@ -112,7 +112,7 @@ MARKET_SPECS: dict[str, dict] = {
         "rsi_buy_max": 66.0,
         "rsi_sell_min": 34.0,
         "contract_val": 1.0,
-        "max_lot": 0.70,
+        "max_lot": 1.50,
         "lot_step": 0.01,
         "feeds": [("yahoo", "NQ=F")],
     },
@@ -133,7 +133,7 @@ MARKET_SPECS: dict[str, dict] = {
         "rsi_buy_max": 66.0,
         "rsi_sell_min": 34.0,
         "contract_val": 1.0,
-        "max_lot": 0.70,
+        "max_lot": 1.50,
         "lot_step": 0.01,
         "feeds": [("yahoo", "YM=F")],
     },
@@ -154,7 +154,7 @@ MARKET_SPECS: dict[str, dict] = {
         "rsi_buy_max": 66.0,
         "rsi_sell_min": 34.0,
         "contract_val": 1.0,
-        "max_lot": 1.00,
+        "max_lot": 1.50,
         "lot_step": 0.01,
         "feeds": [("yahoo", "ES=F")],
     },
@@ -175,7 +175,7 @@ MARKET_SPECS: dict[str, dict] = {
         "rsi_buy_max": 66.0,
         "rsi_sell_min": 34.0,
         "contract_val": 1.0,
-        "max_lot": 0.70,
+        "max_lot": 1.50,
         "lot_step": 0.01,
         "feeds": [("yahoo", "^GDAXI")],
     },
@@ -196,7 +196,7 @@ MARKET_SPECS: dict[str, dict] = {
         "rsi_buy_max": 68.0,
         "rsi_sell_min": 32.0,
         "contract_val": 100.0,
-        "max_lot": 0.25,
+        "max_lot": 0.60,
         "lot_step": 0.01,
         "feeds": [("yahoo", "NVDA")],
     },
@@ -217,7 +217,7 @@ MARKET_SPECS: dict[str, dict] = {
         "rsi_buy_max": 66.0,
         "rsi_sell_min": 34.0,
         "contract_val": 1.0,
-        "max_lot": 0.10,
+        "max_lot": 0.25,
         "lot_step": 0.01,
         "feeds": [("okx", "BTC-USDT"), ("yahoo", "BTC-USD"), ("binance", "BTCUSDT")],
     },
@@ -529,12 +529,12 @@ def log_cloud_signal_to_db(sig: dict, tg_msg: str) -> None:
         pass
 
 
-def calculate_lot_for_25_risk(market_key: str, sl_dist: float) -> float:
-    """Calculate safe lot size so risk is capped at <= $25.00 per trade."""
+def calculate_lot_for_25_risk(market_key: str, sl_dist: float, risk_usd: float = 25.0) -> float:
+    """Calculate safe lot size capped at <= risk_usd per trade (supports Agent 4 dynamic plans: $25 / $50 / $75)."""
     spec = MARKET_SPECS[market_key]
     if sl_dist <= 0:
         return spec["lot_step"]
-    raw = 25.0 / (spec["contract_val"] * sl_dist)
+    raw = float(risk_usd) / (spec["contract_val"] * sl_dist)
     step = spec["lot_step"]
     lot = int(raw / step) * step
     lot = max(step, min(round(lot, 2), spec["max_lot"]))
@@ -990,7 +990,7 @@ def _format_briefing_message(now_alg: datetime.datetime, agents_res: dict, news_
 
 
 def _resolve_active_signals(proposals: dict[str, dict], state: dict) -> None:
-    """Track open approved signals using full candle High/Low to enforce -$50 daily stop and +$80 cap accurately."""
+    """Track open approved signals using dynamic trade risk_usd and full candle High/Low."""
     for sig in state.get("active_signals", []):
         if sig.get("resolved"):
             continue
@@ -999,42 +999,45 @@ def _resolve_active_signals(proposals: dict[str, dict], state: dict) -> None:
             continue
         p_hi = prop.get("bar_high", prop["close_price"])
         p_lo = prop.get("bar_low", prop["close_price"])
+        r_usd = float(sig.get("risk_usd", 25.0))
+        tp1_be_pnl = round(r_usd * (0.70 * 0.45), 2)
+        tp2_full_pnl = round(r_usd * (0.70 * 0.45 + 0.30 * 1.60), 2)
         if sig["dir"] == "BUY":
             if not sig.get("hit_tp1"):
                 if p_lo <= sig["sl"]:
                     sig["resolved"] = True
                     state["losses_today"] += 1
-                    state["realized_pnl"] -= 25.0
+                    state["realized_pnl"] -= r_usd
                 elif p_hi >= sig["tp"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 19.88
+                    state["realized_pnl"] += tp2_full_pnl
                 elif p_hi >= sig.get("tp1", sig["tp"]):
                     sig["hit_tp1"] = True
             else:
                 if p_lo <= sig["entry"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 7.88
+                    state["realized_pnl"] += tp1_be_pnl
                 elif p_hi >= sig["tp"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 19.88
+                    state["realized_pnl"] += tp2_full_pnl
         elif sig["dir"] == "SELL":
             if not sig.get("hit_tp1"):
                 if p_hi >= sig["sl"]:
                     sig["resolved"] = True
                     state["losses_today"] += 1
-                    state["realized_pnl"] -= 25.0
+                    state["realized_pnl"] -= r_usd
                 elif p_lo <= sig["tp"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 19.88
+                    state["realized_pnl"] += tp2_full_pnl
                 elif p_lo <= sig.get("tp1", sig["tp"]):
                     sig["hit_tp1"] = True
             else:
                 if p_hi >= sig["entry"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 7.88
+                    state["realized_pnl"] += tp1_be_pnl
                 elif p_lo <= sig["tp"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 19.88
+                    state["realized_pnl"] += tp2_full_pnl
 
 
 def evaluate_once(
@@ -1055,9 +1058,9 @@ def evaluate_once(
     proposals = manager.collect_proposals(now_alg)
     _resolve_active_signals(proposals, state)
 
-    if state["losses_today"] >= 2 or state["realized_pnl"] <= -50.0:
+    if state["losses_today"] >= 2 or state["realized_pnl"] <= -75.0:
         state["stopped_two_losses"] = True
-    if state["realized_pnl"] >= 80.0:
+    if state["realized_pnl"] >= 140.0:
         state["stopped_profit_cap"] = True
 
     approved = manager.audit_and_approve(proposals, now_alg, state, news_blocked, news_msg)
@@ -1105,6 +1108,8 @@ def evaluate_once(
                     "sl": prop["sl"],
                     "tp1": prop["tp1"],
                     "tp": prop["tp2"],
+                    "risk_usd": prop.get("risk_usd", 25.0),
+                    "plan": prop.get("risk_plan", "A"),
                     "hit_tp1": False,
                     "resolved": False,
                 }
