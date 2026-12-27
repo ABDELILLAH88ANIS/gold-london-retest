@@ -275,7 +275,7 @@ def compute_indicators(bars: list[dict]) -> list[dict]:
 
 
 def _fetch_okx(inst_id: str) -> tuple[list[dict], str]:
-    url = f"https://www.okx.com/api/v5/market/candles?instId={inst_id}&bar=15m&limit=250"
+    url = f"https://www.okx.com/api/v5/market/candles?instId={inst_id}&bar=15m&limit=300"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=6) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
@@ -320,7 +320,7 @@ def _fetch_binance(symbol: str) -> tuple[list[dict], str]:
 
 
 def _fetch_yahoo(symbol: str) -> tuple[list[dict], str]:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=15m&range=5d"
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=15m&range=10d"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=6) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
@@ -1007,16 +1007,16 @@ def _resolve_active_signals(proposals: dict[str, dict], state: dict) -> None:
                     state["realized_pnl"] -= 25.0
                 elif p_hi >= sig["tp"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 37.5
+                    state["realized_pnl"] += 19.88
                 elif p_hi >= sig.get("tp1", sig["tp"]):
                     sig["hit_tp1"] = True
             else:
                 if p_lo <= sig["entry"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 12.5
+                    state["realized_pnl"] += 7.88
                 elif p_hi >= sig["tp"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 37.5
+                    state["realized_pnl"] += 19.88
         elif sig["dir"] == "SELL":
             if not sig.get("hit_tp1"):
                 if p_hi >= sig["sl"]:
@@ -1025,16 +1025,16 @@ def _resolve_active_signals(proposals: dict[str, dict], state: dict) -> None:
                     state["realized_pnl"] -= 25.0
                 elif p_lo <= sig["tp"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 37.5
+                    state["realized_pnl"] += 19.88
                 elif p_lo <= sig.get("tp1", sig["tp"]):
                     sig["hit_tp1"] = True
             else:
                 if p_hi >= sig["entry"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 12.5
+                    state["realized_pnl"] += 7.88
                 elif p_lo <= sig["tp"]:
                     sig["resolved"] = True
-                    state["realized_pnl"] += 37.5
+                    state["realized_pnl"] += 19.88
 
 
 def evaluate_once(
