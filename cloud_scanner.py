@@ -36,11 +36,12 @@ _TG_POLLER_STARTED = False
 
 
 def load_account_config() -> dict:
-    """Load dynamic account balance, daily profit target, and mode (FTM_EVAL / FTM_FUNDED / ALPHA_DIRECT)."""
+    """Load dynamic account balance, peak balance (for trailing DD), daily target, and mode."""
     default = {
-        "account_mode": os.environ.get("ACCOUNT_MODE", "FTM_EVAL").strip().upper(),
+        "account_mode": os.environ.get("ACCOUNT_MODE", "FTM_NITRO").strip().upper(),
         "initial_balance": float(os.environ.get("INITIAL_BALANCE", "5000")),
         "current_balance": float(os.environ.get("ACCOUNT_BALANCE", "5000")),
+        "peak_balance": float(os.environ.get("PEAK_BALANCE", os.environ.get("ACCOUNT_BALANCE", "5000"))),
         "daily_profit_target": float(os.environ.get("DAILY_PROFIT_TARGET", "80")),
         "updated_at": "",
     }
@@ -58,16 +59,19 @@ def load_account_config() -> dict:
 
 def save_account_config(cfg: dict) -> dict:
     """Validate and persist dynamic account config to account_config.json."""
-    mode = str(cfg.get("account_mode", "FTM_EVAL")).strip().upper()
-    if mode not in ("FTM_EVAL", "FTM_FUNDED", "ALPHA_DIRECT"):
-        mode = "FTM_EVAL"
+    mode = str(cfg.get("account_mode", "FTM_NITRO")).strip().upper()
+    if mode not in ("FTM_NITRO", "FTM_EVAL", "FTM_FUNDED", "ALPHA_DIRECT"):
+        mode = "FTM_NITRO"
     init_bal = max(500.0, float(cfg.get("initial_balance", 2500.0 if mode == "ALPHA_DIRECT" else 5000.0)))
     cur_bal = max(100.0, float(cfg.get("current_balance", init_bal)))
+    raw_peak = float(cfg.get("peak_balance", max(init_bal, cur_bal)))
+    peak_bal = max(init_bal, cur_bal, raw_peak)
     daily_tgt = max(5.0, float(cfg.get("daily_profit_target", 15.0 if mode == "ALPHA_DIRECT" else 80.0)))
     clean = {
         "account_mode": mode,
         "initial_balance": round(init_bal, 2),
         "current_balance": round(cur_bal, 2),
+        "peak_balance": round(peak_bal, 2),
         "daily_profit_target": round(daily_tgt, 2),
         "updated_at": datetime.datetime.now(ALGIERS_TZ).strftime("%Y-%m-%d %H:%M Algiers"),
     }
@@ -77,17 +81,57 @@ def save_account_config(cfg: dict) -> dict:
 
 
 def compute_dynamic_risk_profile(cfg: dict) -> dict:
-    """Compute exact safe risk tiers (A / A+ / A++) and daily stop based on account balance, cushion, and mode."""
-    mode = cfg.get("account_mode", "FTM_EVAL")
+    """Compute exact safe risk tiers (A / A+ / A++) and daily stop for FTM_NITRO (6% trailing+lock), FTM_EVAL, FTM_FUNDED, ALPHA_DIRECT."""
+    mode = cfg.get("account_mode", "FTM_NITRO")
     init_b = float(cfg.get("initial_balance", 5000.0))
     cur_b = float(cfg.get("current_balance", init_b))
+    peak_b = max(init_b, cur_b, float(cfg.get("peak_balance", init_b)))
     daily_tgt = float(cfg.get("daily_profit_target", 80.0))
     ratio = cur_b / max(init_b, 1.0)
+    dd_locked = False
 
-    if mode == "ALPHA_DIRECT":
-        floor = init_b * 0.95
+    if mode == "FTM_NITRO":
+        # 1-Step Nitro: 10% target (+$500), 6% trailing DD ($300) locked at initial balance once +6% ($5,300) reached, 50% consistency (<=$200/day safe)
+        max_dd_amt = init_b * 0.06
+        if peak_b >= init_b * 1.06:
+            floor = init_b
+            dd_locked = True
+        else:
+            floor = peak_b - max_dd_amt
         cushion = max(0.0, cur_b - floor)
-        # Hard 1% breach = -$25 on $2,500 -> cap max risk at <= 0.40% ($10)
+        # Hard consistency safety ceiling: 40% of 10% target (= 4% of account = $200 on $5K), safely under 50% ($250) rule!
+        daily_tgt = min(daily_tgt, round(init_b * 0.04, 2))
+        scale = cur_b / 5000.0
+        if dd_locked:
+            tier_app = round(max(35.0, min(70.0 * scale, cushion * 0.25)), 2)
+            tier_ap = round(min(tier_app, max(25.0, 50.0 * scale)), 2)
+            tier_a = round(min(tier_ap, max(18.0, 25.0 * scale)), 2)
+            daily_stop = round(max(35.0, min(75.0 * scale, cushion * 0.25)), 2)
+            zone = "NITRO_LOCKED (Floor Frozen at $5,000!)"
+        elif cushion <= init_b * 0.03:
+            # <= $150 cushion left -> Ultra-defensive
+            tier_a = round(max(10.0, 12.0 * scale), 2)
+            tier_ap = round(max(14.0, 18.0 * scale), 2)
+            tier_app = round(max(18.0, 25.0 * scale), 2)
+            daily_stop = round(max(20.0, min(30.0 * scale, cushion * 0.25)), 2)
+            zone = "NITRO_DEFENSIVE (Protect 6% Trailing Floor)"
+        elif cushion < init_b * 0.052:
+            # $150..$260 cushion -> Controlled rebound
+            tier_a = round(max(14.0, 18.0 * scale), 2)
+            tier_ap = round(max(22.0, 28.0 * scale), 2)
+            tier_app = round(max(30.0, 38.0 * scale), 2)
+            daily_stop = round(max(35.0, min(45.0 * scale, cushion * 0.22)), 2)
+            zone = "NITRO_RECOVERY (Rebuild Cushion)"
+        else:
+            # Fresh / healthy >= $260 cushion before +6% lock
+            tier_a = round(max(18.0, 25.0 * scale), 2)
+            tier_ap = round(max(30.0, 40.0 * scale), 2)
+            tier_app = round(max(40.0, min(55.0 * scale, init_b * 0.011)), 2)
+            daily_stop = round(max(40.0, min(55.0 * scale, init_b * 0.011)), 2)
+            zone = "NITRO_SNIPER (6% Trailing -> Lock at +6%)"
+    elif mode == "ALPHA_DIRECT":
+        floor = peak_b - (init_b * 0.05)
+        cushion = max(0.0, cur_b - floor)
         scale = min(1.0, cur_b / 2500.0)
         tier_a = round(max(4.0, 6.0 * scale), 2)
         tier_ap = round(max(5.0, 8.0 * scale), 2)
@@ -97,7 +141,6 @@ def compute_dynamic_risk_profile(cfg: dict) -> dict:
     elif mode == "FTM_FUNDED":
         floor = init_b * 0.90
         cushion = max(0.0, cur_b - floor)
-        # Shield 1% floating loss = -$50 on $5,000 -> cap max risk at <= 0.76% ($38)
         scale = cur_b / 5000.0
         tier_a = round(max(12.0, 20.0 * scale), 2)
         tier_ap = round(max(18.0, 30.0 * scale), 2)
@@ -109,21 +152,18 @@ def compute_dynamic_risk_profile(cfg: dict) -> dict:
         cushion = max(0.0, cur_b - floor)
         scale = cur_b / 5000.0
         if ratio <= 0.94:
-            # Defensive capital-preservation zone (e.g., <= $4,700 on $5K)
             tier_a = round(max(10.0, 15.0 * scale), 2)
             tier_ap = round(max(15.0, 20.0 * scale), 2)
             tier_app = round(max(20.0, 25.0 * scale), 2)
             daily_stop = round(max(25.0, min(40.0 * scale, cushion * 0.25)), 2)
             zone = "DEFENSIVE (Balance <= 94% — Protect Floor)"
         elif ratio < 1.0:
-            # Smart recovery zone (e.g., $4,701-$4,999 on $5K)
             tier_a = round(max(15.0, 25.0 * scale), 2)
             tier_ap = round(max(25.0, 35.0 * scale), 2)
             tier_app = round(max(35.0, 50.0 * scale), 2)
             daily_stop = round(max(40.0, min(60.0 * scale, cushion * 0.25)), 2)
             zone = "RECOVERY (Balance < 100% — Controlled Rebound)"
         else:
-            # Normal / Profit growth zone (>= $5,000)
             tier_a = round(max(20.0, 25.0 * scale), 2)
             tier_ap = round(max(35.0, 50.0 * scale), 2)
             tier_app = round(max(50.0, min(75.0 * scale, init_b * 0.015)), 2)
@@ -134,8 +174,10 @@ def compute_dynamic_risk_profile(cfg: dict) -> dict:
         "account_mode": mode,
         "initial_balance": init_b,
         "current_balance": cur_b,
+        "peak_balance": round(peak_b, 2),
         "daily_profit_target": daily_tgt,
         "static_floor": round(floor, 2),
+        "dd_locked": dd_locked,
         "drawdown_cushion": round(cushion, 2),
         "zone": zone,
         "tier_a_risk": tier_a,
@@ -1393,12 +1435,13 @@ def _trigger_async_scan(strict_mode: bool = False) -> bool:
 
 
 def _format_profile_confirmation(rp: dict) -> str:
+    lock_tag = " [LOCKED!]" if rp.get("dd_locked") else ""
     return (
         f"Account Updated Successfully!\n"
         f"Mode: {rp['account_mode']}\n"
-        f"Initial: ${rp['initial_balance']:,.2f} | Today Balance: ${rp['current_balance']:,.2f}\n"
-        f"Static Floor: ${rp['static_floor']:,.2f} | Cushion: ${rp['drawdown_cushion']:,.2f}\n"
-        f"Daily Profit Target: +${rp['daily_profit_target']:.2f} | Daily Loss Stop: -${rp['daily_loss_stop']:.2f}\n"
+        f"Initial: ${rp['initial_balance']:,.2f} | Today: ${rp['current_balance']:,.2f} | Peak: ${rp.get('peak_balance', rp['current_balance']):,.2f}\n"
+        f"Red Floor: ${rp['static_floor']:,.2f}{lock_tag} | Cushion: ${rp['drawdown_cushion']:,.2f}\n"
+        f"Daily Target: +${rp['daily_profit_target']:.2f} | Daily Stop: -${rp['daily_loss_stop']:.2f}\n"
         f"Active Risk Zone: {rp['zone']}\n"
         f"Agent 4 Plans -> A: ${rp['tier_a_risk']:.0f} | A+: ${rp['tier_ap_risk']:.0f} | A++: ${rp['tier_app_risk']:.0f}"
     )
@@ -1424,7 +1467,7 @@ def _register_telegram_commands(bot_token: str) -> None:
         {"command": "set", "description": "ضبط الرصيد والهدف اليومي (مثال: /set 4800 80)"},
         {"command": "balance", "description": "تحديث رصيد الحساب اليوم (مثال: /balance 4850)"},
         {"command": "target", "description": "تحديث هدف الربح اليومي (مثال: /target 60)"},
-        {"command": "mode", "description": "تغيير الحساب: ftm | funded | alpha"},
+        {"command": "mode", "description": "تغيير الحساب: nitro | ftm | funded | alpha"},
         {"command": "status", "description": "عرض الرصيد، خطط اللوت، وربح اليوم"},
         {"command": "scan", "description": "فحص فوري للأسواق الـ 9 وإرسال التقرير"},
         {"command": "help", "description": "شرح جميع الأوامر"},
@@ -1443,7 +1486,7 @@ def _send_telegram_menu(bot_token: str, chat_id: str, rp: dict) -> None:
         f"الهدف اليومي: +${rp['daily_profit_target']:.0f} | الوقف: -${rp['daily_loss_stop']:.0f}\n"
         f"الخطط: A=${rp['tier_a_risk']:.0f} | A+=${rp['tier_ap_risk']:.0f} | A++=${rp['tier_app_risk']:.0f}\n\n"
         "اختر من الأزرار بالأسفل أو أرسل:\n"
-        "/set 4800 80 (الرصيد ثم الهدف اليومي)"
+        "/set 5000 80 (الرصيد ثم الهدف اليومي)"
     )
     keyboard = {
         "inline_keyboard": [
@@ -1452,11 +1495,14 @@ def _send_telegram_menu(bot_token: str, chat_id: str, rp: dict) -> None:
                 {"text": "🔍 فحص الأسواق (/scan)", "callback_data": "cmd_scan"},
             ],
             [
-                {"text": "🏆 FTM تقييم ($5K)", "callback_data": "mode_ftm"},
+                {"text": "⚡ FTM 1-Step Nitro ($5K)", "callback_data": "mode_nitro"},
+                {"text": "🎯 Alpha Direct ($2.5K)", "callback_data": "mode_alpha"},
+            ],
+            [
+                {"text": "🏆 FTM 2-Step ($5K)", "callback_data": "mode_ftm"},
                 {"text": "🔒 FTM ممول (Shield)", "callback_data": "mode_funded"},
             ],
             [
-                {"text": "🎯 Alpha Direct ($2.5K)", "callback_data": "mode_alpha"},
                 {"text": "❓ شرح الأوامر (/help)", "callback_data": "cmd_help"},
             ],
         ]
@@ -1488,6 +1534,7 @@ def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
             cfg["daily_profit_target"] = float(parts[2].replace("$", "").replace(",", ""))
             if len(parts) >= 4:
                 cfg["initial_balance"] = float(parts[3].replace("$", "").replace(",", ""))
+                cfg["peak_balance"] = max(cfg["initial_balance"], cfg["current_balance"])
             saved = save_account_config(cfg)
             rp = compute_dynamic_risk_profile(saved)
             send_telegram_text(bot_token, chat_id, _format_profile_confirmation(rp))
@@ -1496,7 +1543,7 @@ def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
             send_telegram_text(
                 bot_token,
                 chat_id,
-                "أرسل الأمر متبوعاً برصيد اليوم ثم الهدف اليومي، مثال:\n/set 4800 80\nأو لـ Alpha:\n/set 2500 15 2500",
+                "أرسل الأمر متبوعاً برصيد اليوم ثم الهدف اليومي، مثال:\n/set 5000 80\nأو لبدء حساب جديد:\n/set 5000 80 5000",
             )
         elif cmd == "/balance" and len(parts) >= 2:
             cfg["current_balance"] = float(parts[1].replace("$", "").replace(",", ""))
@@ -1516,23 +1563,33 @@ def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
             send_telegram_text(bot_token, chat_id, "أرسل هدف الربح اليومي بعد الأمر، مثال:\n/target 80")
         elif cmd == "/mode" and len(parts) >= 2:
             m = parts[1].lower()
-            if m in ("alpha", "alpha_direct", "direct"):
+            if m in ("nitro", "1step", "1-step", "ftm_nitro"):
+                cfg["account_mode"] = "FTM_NITRO"
+                cfg["initial_balance"] = 5000.0
+                if cfg["current_balance"] < 3500.0:
+                    cfg["current_balance"] = 5000.0
+                cfg["peak_balance"] = max(5000.0, cfg["current_balance"])
+                cfg["daily_profit_target"] = 80.0
+            elif m in ("alpha", "alpha_direct", "direct"):
                 cfg["account_mode"] = "ALPHA_DIRECT"
                 cfg["initial_balance"] = 2500.0
                 if cfg["current_balance"] > 3500.0:
                     cfg["current_balance"] = 2500.0
+                cfg["peak_balance"] = max(2500.0, cfg["current_balance"])
                 cfg["daily_profit_target"] = 15.0
             elif m in ("funded", "ftm_funded"):
                 cfg["account_mode"] = "FTM_FUNDED"
                 cfg["initial_balance"] = 5000.0
                 if cfg["current_balance"] < 3500.0:
                     cfg["current_balance"] = 5000.0
+                cfg["peak_balance"] = max(5000.0, cfg["current_balance"])
                 cfg["daily_profit_target"] = 80.0
             else:
                 cfg["account_mode"] = "FTM_EVAL"
                 cfg["initial_balance"] = 5000.0
                 if cfg["current_balance"] < 3500.0:
                     cfg["current_balance"] = 5000.0
+                cfg["peak_balance"] = max(5000.0, cfg["current_balance"])
                 cfg["daily_profit_target"] = 80.0
             saved = save_account_config(cfg)
             rp = compute_dynamic_risk_profile(saved)
@@ -1542,7 +1599,7 @@ def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
             send_telegram_text(
                 bot_token,
                 chat_id,
-                "اختر نوع الحساب:\n/mode ftm (تقييم $5K)\n/mode funded (ممول $5K Shield)\n/mode alpha (Alpha Direct $2.5K)",
+                "اختر نوع الحساب:\n/mode nitro (1-Step Nitro $5K — 6% Trailing)\n/mode alpha (Alpha Direct $2.5K)\n/mode ftm (2-Step Plus $5K)\n/mode funded (FTM ممول Shield)",
             )
         elif cmd == "/scan":
             send_telegram_text(bot_token, chat_id, "جاري فحص الأسواق الـ 9 عبر الوكلاء الأربعة...")
@@ -1558,15 +1615,16 @@ def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
             send_telegram_text(bot_token, chat_id, msg)
         elif cmd == "/help":
             help_txt = (
-                "قائمة أوامر الوكلاء الأربعة:\n"
+                "قائمة أوامر الوكلاء الأربعة (1-Step Nitro):\n"
                 "/menu -> القائمة الرئيسية بالأزرار\n"
-                "/set 4800 80 -> ضبط الرصيد ($4800) والهدف اليومي (+$80)\n"
-                "/balance 4850 -> تحديث الرصيد فقط\n"
-                "/target 60 -> تحديث الهدف اليومي فقط\n"
-                "/mode ftm -> تحدي FTM تقييم ($5K)\n"
-                "/mode funded -> حساب FTM ممول (Shield <= $38)\n"
+                "/set 5000 80 -> ضبط الرصيد ($5000) والهدف اليومي (+$80)\n"
+                "/balance 5150 -> تحديث الرصيد (يتتبع القمة والتراجع المتحرك 6% تلقائياً)\n"
+                "/target 80 -> تحديث الهدف اليومي (سقف أمان 50% استمرارية <= $200)\n"
+                "/mode nitro -> تحدي FTM 1-Step Nitro ($5K — 6% متحرك يُقفل عند +6%)\n"
                 "/mode alpha -> حساب Alpha Direct ($2.5K <= $10)\n"
-                "/status -> حالة الحساب وخطط اللوت النشطة\n"
+                "/mode ftm -> تحدي FTM 2-Step Plus ($5K)\n"
+                "/mode funded -> حساب FTM ممول (Shield <= $38)\n"
+                "/status -> حالة الحساب، الخط الأحمر، وخطط اللوت النشطة\n"
                 "/scan -> فحص فوري للأسواق الـ 9"
             )
             send_telegram_text(bot_token, chat_id, help_txt)
@@ -1600,6 +1658,7 @@ def _start_telegram_command_poller() -> None:
             "cmd_status": "/status",
             "cmd_scan": "/scan",
             "cmd_help": "/help",
+            "mode_nitro": "/mode nitro",
             "mode_ftm": "/mode ftm",
             "mode_funded": "/mode funded",
             "mode_alpha": "/mode alpha",
@@ -1642,12 +1701,14 @@ def _render_dashboard_html(st: dict | None) -> str:
     form_html = (
         "<form method='POST' action='/config' style='background:#161d2b;border:1px solid #2d3e58;padding:14px;border-radius:8px;margin:14px 0;display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;'>"
         f"<div><label>Account Mode</label><br><select name='account_mode' style='padding:6px;background:#0e121a;color:#fff;border:1px solid #38bdf8;'>"
-        f"<option value='FTM_EVAL' {'selected' if mode=='FTM_EVAL' else ''}>FTM Evaluation ($5K)</option>"
-        f"<option value='FTM_FUNDED' {'selected' if mode=='FTM_FUNDED' else ''}>FTM Funded ($5K Shield 1%)</option>"
+        f"<option value='FTM_NITRO' {'selected' if mode=='FTM_NITRO' else ''}>FTM 1-Step Nitro ($5K — 6% Trailing)</option>"
         f"<option value='ALPHA_DIRECT' {'selected' if mode=='ALPHA_DIRECT' else ''}>Alpha Direct ($2.5K)</option>"
+        f"<option value='FTM_EVAL' {'selected' if mode=='FTM_EVAL' else ''}>FTM 2-Step Plus ($5K)</option>"
+        f"<option value='FTM_FUNDED' {'selected' if mode=='FTM_FUNDED' else ''}>FTM Funded ($5K Shield 1%)</option>"
         "</select></div>"
         f"<div><label>Initial Size ($)</label><br><input name='initial_balance' type='number' step='1' value='{rp['initial_balance']:.0f}' style='width:95px;padding:6px;background:#0e121a;color:#fff;border:1px solid #2d3e58;'></div>"
         f"<div><label>Today Balance ($)</label><br><input name='current_balance' type='number' step='0.01' value='{rp['current_balance']:.2f}' style='width:110px;padding:6px;background:#0e121a;color:#fff;border:1px solid #38bdf8;'></div>"
+        f"<div><label>Peak Balance ($)</label><br><input name='peak_balance' type='number' step='0.01' value='{rp['peak_balance']:.2f}' style='width:105px;padding:6px;background:#0e121a;color:#fff;border:1px solid #2d3e58;'></div>"
         f"<div><label>Daily Profit Target ($)</label><br><input name='daily_profit_target' type='number' step='1' value='{rp['daily_profit_target']:.0f}' style='width:110px;padding:6px;background:#0e121a;color:#fff;border:1px solid #38bdf8;'></div>"
         "<div><button type='submit' style='padding:7px 14px;background:#38bdf8;color:#0e121a;font-weight:bold;border:none;border-radius:4px;cursor:pointer;'>Save & Update 4 Agents</button></div>"
         f"<div style='width:100%;font-size:12px;color:#93c5fd;'>"

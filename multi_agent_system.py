@@ -1177,14 +1177,14 @@ class Agent3_CautiousRiskGuardian:
         today_date = now_alg.date()
 
         rp = risk_profile or {
-            "account_mode": "FTM_EVAL",
+            "account_mode": "FTM_NITRO",
             "current_balance": 5000.0,
             "daily_profit_target": 80.0,
-            "daily_loss_stop": 75.0,
+            "daily_loss_stop": 55.0,
             "tier_a_risk": 25.0,
-            "tier_ap_risk": 50.0,
-            "tier_app_risk": 75.0,
-            "zone": "GROWTH",
+            "tier_ap_risk": 40.0,
+            "tier_app_risk": 55.0,
+            "zone": "NITRO_SNIPER",
         }
         daily_stop = float(rp.get("daily_loss_stop", 75.0))
         daily_target = float(rp.get("daily_profit_target", 80.0))
