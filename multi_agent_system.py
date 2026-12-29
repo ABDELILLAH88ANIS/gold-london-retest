@@ -1167,13 +1167,29 @@ class Agent3_CautiousRiskGuardian:
         already_alerted_sessions: set[str],
         corr_dirs_taken: set[str],
         approved_so_far: int,
+        risk_profile: dict | None = None,
     ) -> tuple[bool, str]:
-        """Paranoid risk checklist: rejects ANY trade with news, chop, spike, chase, correlation, or limit danger."""
+        """Paranoid risk checklist adapted dynamically to today's account balance, drawdown cushion, and daily target."""
         sym = prop["symbol"]
         spec = self.market_specs[sym]
         bar_dt = prop["bar_dt"]
         session_label = prop.get("session")
         today_date = now_alg.date()
+
+        rp = risk_profile or {
+            "account_mode": "FTM_EVAL",
+            "current_balance": 5000.0,
+            "daily_profit_target": 80.0,
+            "daily_loss_stop": 75.0,
+            "tier_a_risk": 25.0,
+            "tier_ap_risk": 50.0,
+            "tier_app_risk": 75.0,
+            "zone": "GROWTH",
+        }
+        daily_stop = float(rp.get("daily_loss_stop", 75.0))
+        daily_target = float(rp.get("daily_profit_target", 80.0))
+        tier_a = float(rp.get("tier_a_risk", 25.0))
+        tier_app = float(rp.get("tier_app_risk", 75.0))
 
         in_window = (
             bar_dt.date() == today_date
@@ -1184,10 +1200,10 @@ class Agent3_CautiousRiskGuardian:
             if sym == "BTCUSD":
                 return False, "WAIT: Stale BTCUSD bar (>45m)"
             return False, f"WAIT: Outside {sym} active sessions (Asia/London/US AM+PM)"
-        if state.get("stopped_two_losses") or state.get("losses_today", 0) >= 2 or state.get("realized_pnl", 0.0) <= -75.0:
-            return False, "RISK VETO: Daily loss limit reached (-$75 / 2 losses — FTM -$200 safe)"
-        if state.get("stopped_profit_cap") or state.get("realized_pnl", 0.0) >= 140.0:
-            return False, "RISK VETO: Daily profit protection cap (+$140) reached"
+        if state.get("stopped_two_losses") or state.get("losses_today", 0) >= 2 or state.get("realized_pnl", 0.0) <= -daily_stop:
+            return False, f"RISK VETO: Daily loss stop reached (-${daily_stop:.0f} / 2 losses)"
+        if state.get("stopped_profit_cap") or state.get("realized_pnl", 0.0) >= daily_target:
+            return False, f"RISK VETO: Daily profit target (+${daily_target:.0f}) reached!"
         if state.get("alerts_today", 0) + approved_so_far >= self.MAX_ALERTS_PER_DAY:
             return False, f"RISK VETO: Max {self.MAX_ALERTS_PER_DAY} daily alerts reached"
         if session_label in already_alerted_sessions:
@@ -1198,6 +1214,9 @@ class Agent3_CautiousRiskGuardian:
             return False, f"RISK VETO: Max 1 trade/day on {sym} already taken"
         if is_weekend_btc and (state.get("alerts_today", 0) + approved_so_far >= 2):
             return False, "RISK VETO: Max 2 weekend BTCUSD alerts reached"
+        # Alpha Direct prohibits single-stock CFDs (NVDA) and weekend holding
+        if rp.get("account_mode") == "ALPHA_DIRECT" and sym == "NVDA":
+            return False, "RISK VETO: NVDA not available on Alpha Direct"
         if news_blocked:
             return False, f"RISK VETO: High-Impact News window ({news_msg})"
         if state.get("last_alert_bar_by_sym", {}).get(sym) == prop["closed_bar_ts"]:
@@ -1221,17 +1240,29 @@ class Agent3_CautiousRiskGuardian:
         if sym in ("US100", "US30", "US500", "NVDA") and f"US_EQ_{prop['proposed_dir']}" in corr_dirs_taken:
             return False, "RISK VETO: Duplicate correlated US Indices/Tech exposure"
 
-        # Base safety pre-check at $25; Agent 4 (ChiefExpert) selects final A ($25) / A+ ($50) / A++ ($75) plan
-        base_lot = self.lot_fn(sym, prop["sl_dist"], 25.0)
-        base_risk = round(base_lot * spec["contract_val"] * prop["sl_dist"])
+        # Base safety pre-check + remaining daily risk budget (never exceed daily_stop; throttle risk when near daily_target!)
+        cur_pnl = float(state.get("realized_pnl", 0.0))
+        rem_loss_budget = max(0.0, daily_stop + cur_pnl)  # e.g. stop $60 + pnl -$20 = $40 left
+        rem_profit_need = max(5.0, daily_target - cur_pnl)
+        # Expected full TP2 win is ~0.795R; scale max risk so we don't over-risk for the last $15 of today's target
+        target_capped_risk = round(rem_profit_need / 0.60, 2)
+        if state.get("losses_today", 0) == 0 and cur_pnl >= -10.0:
+            max_safe_trade_risk = min(tier_app, rem_loss_budget, max(tier_a, target_capped_risk))
+        else:
+            max_safe_trade_risk = min(tier_a, rem_loss_budget)
+        max_safe_trade_risk = round(max(4.0, max_safe_trade_risk), 2)
+
+        base_lot = self.lot_fn(sym, prop["sl_dist"], tier_a)
+        base_risk = round(base_lot * spec["contract_val"] * prop["sl_dist"], 2)
         prop["lot"] = base_lot
         prop["risk_usd"] = base_risk
-        prop["reward_usd"] = round(base_risk * 1.60)
-        # Compute remaining safe daily risk budget (never allow daily loss to exceed -$100, $100 cushion below FTM -$200!)
-        cur_pnl = float(state.get("realized_pnl", 0.0))
-        max_safe_trade_risk = 75.0 if (state.get("losses_today", 0) == 0 and cur_pnl >= -10.0) else 25.0
+        prop["reward_usd"] = round(base_risk * 1.60, 2)
         prop["max_allowed_risk_usd"] = max_safe_trade_risk
-        return True, f"RISK PASS: Budget <= ${max_safe_trade_risk:.0f} | ADX {prop['adx']} | RSI {prop['rsi14']} | News Clear"
+        prop["risk_profile"] = rp
+        return True, (
+            f"RISK PASS [{rp.get('zone', 'GROWTH').split()[0]}]: "
+            f"Budget <= ${max_safe_trade_risk:.0f} | Need +${rem_profit_need:.0f} | ADX {prop['adx']}"
+        )
 
 
 class Agent4_ChiefExpertApprover:
@@ -1266,7 +1297,7 @@ class Agent4_ChiefExpertApprover:
     }
 
     def _score_and_select_plan(self, prop: dict) -> tuple[int, str, float]:
-        """Score trade quality (0-100) and pick Plan A ($25), Plan B ($50), or Plan D ($75) within Agent 3's safe budget."""
+        """Score trade quality (0-100) and pick Plan A / A+ / A++ dynamically scaled to today's account balance & target."""
         score = 40  # Base score for passing all 8 Sniper-80% institutional laws
         conf = float(prop.get("confidence_pct", 0.0))
         if conf >= 58.0:
@@ -1285,13 +1316,20 @@ class Agent4_ChiefExpertApprover:
             score += 5
         score = min(100, score)
 
-        # Quality-Tiered Sizing (verified: Score >= 75 achieved 89.2% WR; Score < 68 rejected by Agent 4)
-        budget = float(prop.get("max_allowed_risk_usd", 25.0))
-        if score >= 82 and prop["symbol"] != "BTCUSD" and budget >= 75.0:
-            return score, "A++ (Plan D $75)", 75.0
-        if score >= 75 and budget >= 50.0:
-            return score, "A+ (Plan B $50)", 50.0
-        return score, "A (Plan A $25)", 25.0
+        rp = prop.get("risk_profile") or {}
+        tier_a = float(rp.get("tier_a_risk", 25.0))
+        tier_ap = float(rp.get("tier_ap_risk", 50.0))
+        tier_app = float(rp.get("tier_app_risk", 75.0))
+        budget = float(prop.get("max_allowed_risk_usd", tier_a))
+
+        if score >= 82 and prop["symbol"] != "BTCUSD":
+            chosen = min(tier_app, budget)
+            return score, f"A++ (${chosen:.0f})", chosen
+        if score >= 75:
+            chosen = min(tier_ap, budget)
+            return score, f"A+ (${chosen:.0f})", chosen
+        chosen = min(tier_a, budget)
+        return score, f"A (${chosen:.0f})", chosen
 
     def final_verdict(self, prop: dict, spec: dict, lot_fn=None) -> tuple[bool, str]:
         """Senior Expert reviews Agents 1+2+3 dossier against all 8 Sniper Laws, selects dynamic Risk Plan & Lot."""
@@ -1433,6 +1471,7 @@ class ManagerAgent:
         state: dict,
         news_blocked: bool,
         news_msg: str,
+        risk_profile: dict | None = None,
     ) -> list[dict]:
         """Run Agent 3 (Cautious Risk Guardian) -> Agent 4 (Chief Expert Approver) on every proposal."""
         approved: list[dict] = []
@@ -1460,10 +1499,11 @@ class ManagerAgent:
                 prop["manager_decision"] = f"REJECTED: Feed error ({prop['error']})"
                 continue
 
-            # Stage 3: Paranoid Risk Guardian
+            # Stage 3: Paranoid Risk Guardian (adapted to today's account balance & daily profit target)
             risk_ok, risk_msg = self.agent3_risk.audit_risk(
                 prop, now_alg, state, news_blocked, news_msg,
-                already_alerted_syms, already_alerted_sessions, corr_dirs_taken, len(approved)
+                already_alerted_syms, already_alerted_sessions, corr_dirs_taken, len(approved),
+                risk_profile=risk_profile,
             )
             prop["agent3_cautious_risk"] = risk_msg
             if not risk_ok:

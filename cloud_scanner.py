@@ -17,6 +17,7 @@ import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from gold_london_retest_db import DB_PATH, get_connection, init_db, send_telegram_text
@@ -24,12 +25,124 @@ from multi_agent_system import ManagerAgent
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "cloud_state.json")
+ACCOUNT_CONFIG_PATH = os.path.join(BASE_DIR, "account_config.json")
 NEWS_CACHE_PATH = os.path.join(BASE_DIR, "news_cache.json")
 ALGIERS_TZ = datetime.timezone(datetime.timedelta(hours=1))
 
 _SCAN_LOCK = threading.Lock()
 _LAST_STATUS: dict | None = None
 _NEWS_CACHE: dict = {"fetched_at": 0.0, "events": None, "last_fail_at": 0.0}
+_TG_POLLER_STARTED = False
+
+
+def load_account_config() -> dict:
+    """Load dynamic account balance, daily profit target, and mode (FTM_EVAL / FTM_FUNDED / ALPHA_DIRECT)."""
+    default = {
+        "account_mode": os.environ.get("ACCOUNT_MODE", "FTM_EVAL").strip().upper(),
+        "initial_balance": float(os.environ.get("INITIAL_BALANCE", "5000")),
+        "current_balance": float(os.environ.get("ACCOUNT_BALANCE", "5000")),
+        "daily_profit_target": float(os.environ.get("DAILY_PROFIT_TARGET", "80")),
+        "updated_at": "",
+    }
+    if os.path.exists(ACCOUNT_CONFIG_PATH):
+        try:
+            with open(ACCOUNT_CONFIG_PATH, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+            for k, v in default.items():
+                saved.setdefault(k, v)
+            return saved
+        except Exception:
+            pass
+    return default
+
+
+def save_account_config(cfg: dict) -> dict:
+    """Validate and persist dynamic account config to account_config.json."""
+    mode = str(cfg.get("account_mode", "FTM_EVAL")).strip().upper()
+    if mode not in ("FTM_EVAL", "FTM_FUNDED", "ALPHA_DIRECT"):
+        mode = "FTM_EVAL"
+    init_bal = max(500.0, float(cfg.get("initial_balance", 2500.0 if mode == "ALPHA_DIRECT" else 5000.0)))
+    cur_bal = max(100.0, float(cfg.get("current_balance", init_bal)))
+    daily_tgt = max(5.0, float(cfg.get("daily_profit_target", 15.0 if mode == "ALPHA_DIRECT" else 80.0)))
+    clean = {
+        "account_mode": mode,
+        "initial_balance": round(init_bal, 2),
+        "current_balance": round(cur_bal, 2),
+        "daily_profit_target": round(daily_tgt, 2),
+        "updated_at": datetime.datetime.now(ALGIERS_TZ).strftime("%Y-%m-%d %H:%M Algiers"),
+    }
+    with open(ACCOUNT_CONFIG_PATH, "w", encoding="utf-8") as fh:
+        json.dump(clean, fh, indent=2)
+    return clean
+
+
+def compute_dynamic_risk_profile(cfg: dict) -> dict:
+    """Compute exact safe risk tiers (A / A+ / A++) and daily stop based on account balance, cushion, and mode."""
+    mode = cfg.get("account_mode", "FTM_EVAL")
+    init_b = float(cfg.get("initial_balance", 5000.0))
+    cur_b = float(cfg.get("current_balance", init_b))
+    daily_tgt = float(cfg.get("daily_profit_target", 80.0))
+    ratio = cur_b / max(init_b, 1.0)
+
+    if mode == "ALPHA_DIRECT":
+        floor = init_b * 0.95
+        cushion = max(0.0, cur_b - floor)
+        # Hard 1% breach = -$25 on $2,500 -> cap max risk at <= 0.40% ($10)
+        scale = min(1.0, cur_b / 2500.0)
+        tier_a = round(max(4.0, 6.0 * scale), 2)
+        tier_ap = round(max(5.0, 8.0 * scale), 2)
+        tier_app = round(max(6.0, min(10.0 * scale, init_b * 0.004)), 2)
+        daily_stop = round(max(12.0, min(18.0 * scale, cushion * 0.25)), 2)
+        zone = "ALPHA_SAFE (1% Hard Breach Guard)"
+    elif mode == "FTM_FUNDED":
+        floor = init_b * 0.90
+        cushion = max(0.0, cur_b - floor)
+        # Shield 1% floating loss = -$50 on $5,000 -> cap max risk at <= 0.76% ($38)
+        scale = cur_b / 5000.0
+        tier_a = round(max(12.0, 20.0 * scale), 2)
+        tier_ap = round(max(18.0, 30.0 * scale), 2)
+        tier_app = round(max(24.0, min(38.0 * scale, init_b * 0.0076)), 2)
+        daily_stop = round(max(35.0, min(75.0 * scale, cushion * 0.25)), 2)
+        zone = "FTM_FUNDED (Shield 1% Guard <= $38)"
+    else:
+        floor = init_b * 0.90
+        cushion = max(0.0, cur_b - floor)
+        scale = cur_b / 5000.0
+        if ratio <= 0.94:
+            # Defensive capital-preservation zone (e.g., <= $4,700 on $5K)
+            tier_a = round(max(10.0, 15.0 * scale), 2)
+            tier_ap = round(max(15.0, 20.0 * scale), 2)
+            tier_app = round(max(20.0, 25.0 * scale), 2)
+            daily_stop = round(max(25.0, min(40.0 * scale, cushion * 0.25)), 2)
+            zone = "DEFENSIVE (Balance <= 94% — Protect Floor)"
+        elif ratio < 1.0:
+            # Smart recovery zone (e.g., $4,701-$4,999 on $5K)
+            tier_a = round(max(15.0, 25.0 * scale), 2)
+            tier_ap = round(max(25.0, 35.0 * scale), 2)
+            tier_app = round(max(35.0, 50.0 * scale), 2)
+            daily_stop = round(max(40.0, min(60.0 * scale, cushion * 0.25)), 2)
+            zone = "RECOVERY (Balance < 100% — Controlled Rebound)"
+        else:
+            # Normal / Profit growth zone (>= $5,000)
+            tier_a = round(max(20.0, 25.0 * scale), 2)
+            tier_ap = round(max(35.0, 50.0 * scale), 2)
+            tier_app = round(max(50.0, min(75.0 * scale, init_b * 0.015)), 2)
+            daily_stop = round(max(50.0, min(75.0 * scale, init_b * 0.015)), 2)
+            zone = "GROWTH (Balance >= 100% — Full Sniper)"
+
+    return {
+        "account_mode": mode,
+        "initial_balance": init_b,
+        "current_balance": cur_b,
+        "daily_profit_target": daily_tgt,
+        "static_floor": round(floor, 2),
+        "drawdown_cushion": round(cushion, 2),
+        "zone": zone,
+        "tier_a_risk": tier_a,
+        "tier_ap_risk": tier_ap,
+        "tier_app_risk": tier_app,
+        "daily_loss_stop": daily_stop,
+    }
 
 MARKET_SPECS: dict[str, dict] = {
     "XAUUSD": {
@@ -466,6 +579,7 @@ def load_state(today_key: str) -> dict:
         "stopped_two_losses": False,
         "stopped_profit_cap": False,
         "sent_two_loss_msg": False,
+        "sent_profit_cap_msg": False,
         "sent_morning_brief": False,
         "sent_no_setup_msg": False,
         "last_alert_bar_by_sym": {},
@@ -957,17 +1071,21 @@ def evaluate_xau_psych_strategy(
     }
 
 
-def _format_briefing_message(now_alg: datetime.datetime, agents_res: dict, news_msg: str) -> str:
+def _format_briefing_message(
+    now_alg: datetime.datetime, agents_res: dict, news_msg: str, risk_profile: dict | None = None
+) -> str:
     total_all = sum(
         a.get("total_strategies", 59 if sym == "XAUUSD" else 38)
         for sym, a in agents_res.items()
     )
+    rp = risk_profile or compute_dynamic_risk_profile(load_account_config())
     lines = [
         f"4-AGENT DESK BRIEFING ({now_alg.strftime('%Y-%m-%d %H:%M')} Algiers)",
         "Pipeline: 1.MarketWatcher -> 2.StrategyScout -> 3.CautiousRisk -> 4.ChiefExpert",
-        f"9 Markets ({total_all} Strategies: Sweep + Orderflow + Market Structure)",
-        f"Sessions: Asia (01-07) | London (08-13) | US AM (14-17) | US PM (17-22) | BTC 24/7",
-        f"Risk: <=$25/trade | Max 1/Session | Stop -$50 | News: {news_msg}",
+        f"Account: {rp['account_mode']} | Balance: ${rp['current_balance']:,.2f} (Floor ${rp['static_floor']:,.0f} | Cushion ${rp['drawdown_cushion']:,.0f})",
+        f"Daily Target: +${rp['daily_profit_target']:.0f} | Daily Stop: -${rp['daily_loss_stop']:.0f} | Zone: {rp['zone'].split()[0]}",
+        f"Dynamic Risk Plans: A=${rp['tier_a_risk']:.0f} | A+=${rp['tier_ap_risk']:.0f} | A++=${rp['tier_app_risk']:.0f}",
+        f"9 Markets ({total_all} Strategies) | News: {news_msg}",
         "",
     ]
     for sym, a in agents_res.items():
@@ -985,7 +1103,7 @@ def _format_briefing_message(now_alg: datetime.datetime, agents_res: dict, news_
                 f"• {sym}: {a['close_price']} | B {a['buy_votes']}/{tot} S {a['sell_votes']}/{tot} | "
                 f"ADX {a['adx']}{t_str} | {a.get('manager_decision', 'WAIT')}"
             )
-    lines.append("\nManual entry only. Entry alerts arrive ONLY when Agent 4 (ChiefExpert) approves.")
+    lines.append("\nCommands: /set <balance> <target> | /mode ftm|funded|alpha | /status")
     return "\n".join(lines)
 
 
@@ -1050,6 +1168,8 @@ def evaluate_once(
     now_alg = datetime.datetime.now(ALGIERS_TZ)
     today_key = now_alg.date().isoformat()
     state = load_state(today_key)
+    acc_cfg = load_account_config()
+    risk_profile = compute_dynamic_risk_profile(acc_cfg)
 
     news_blocked, news_msg = check_usd_high_impact_news(now_alg)
     bot_token, chat_id = load_telegram_credentials()
@@ -1058,12 +1178,16 @@ def evaluate_once(
     proposals = manager.collect_proposals(now_alg)
     _resolve_active_signals(proposals, state)
 
-    if state["losses_today"] >= 2 or state["realized_pnl"] <= -75.0:
+    daily_stop = float(risk_profile["daily_loss_stop"])
+    daily_target = float(risk_profile["daily_profit_target"])
+    if state["losses_today"] >= 2 or state["realized_pnl"] <= -daily_stop:
         state["stopped_two_losses"] = True
-    if state["realized_pnl"] >= 140.0:
+    if state["realized_pnl"] >= daily_target:
         state["stopped_profit_cap"] = True
 
-    approved = manager.audit_and_approve(proposals, now_alg, state, news_blocked, news_msg)
+    approved = manager.audit_and_approve(
+        proposals, now_alg, state, news_blocked, news_msg, risk_profile=risk_profile
+    )
 
     for prop in approved:
         sym = prop["symbol"]
@@ -1117,8 +1241,21 @@ def evaluate_once(
 
     if state["stopped_two_losses"] and not state["sent_two_loss_msg"] and not dry_run:
         if bot_token and chat_id:
-            send_telegram_text(bot_token, chat_id, "Stop for today. 2 losses reached. Come back tomorrow.")
+            send_telegram_text(
+                bot_token,
+                chat_id,
+                f"Stop for today. Daily loss limit (-${daily_stop:.0f} / 2 losses) reached. Protect your balance and come back tomorrow.",
+            )
         state["sent_two_loss_msg"] = True
+
+    if state["stopped_profit_cap"] and not state.get("sent_profit_cap_msg") and not dry_run:
+        if bot_token and chat_id:
+            send_telegram_text(
+                bot_token,
+                chat_id,
+                f"Daily Profit Target (+${daily_target:.0f}) REACHED! Realized: +${state['realized_pnl']:.2f}. Stop for today and protect your gains.",
+            )
+        state["sent_profit_cap_msg"] = True
 
     # Sanitize proposals for JSON serialization (drop datetime bar_dt)
     clean_agents: dict[str, dict] = {}
@@ -1135,7 +1272,7 @@ def evaluate_once(
         or send_brief_now
     ):
         if bot_token and chat_id:
-            brief = _format_briefing_message(now_alg, clean_agents, news_msg)
+            brief = _format_briefing_message(now_alg, clean_agents, news_msg, risk_profile=risk_profile)
             ok_tg, info_tg = send_telegram_text(bot_token, chat_id, brief)
             telegram_status = f"briefing({'ok' if ok_tg else 'fail'}:{info_tg})"
             print(f"[Telegram Briefing] {telegram_status}")
@@ -1169,6 +1306,7 @@ def evaluate_once(
         "now_algiers": now_alg.strftime("%Y-%m-%d %H:%M:%S"),
         "architecture": f"4-Agent Pipeline (1.MarketWatcher -> 2.StrategyScout [{total_all_strats} Strategies] -> 3.CautiousRiskGuardian -> 4.ChiefExpertApprover)",
         "window_algiers": "Asia 01-07 | London 08-13 | US AM 14-17 | US PM 17-22 | BTCUSD 24/7 (Mon-Sun)",
+        "account_profile": risk_profile,
         "news_blocked": news_blocked,
         "news_status": news_msg,
         "alerts_today": state["alerts_today"],
@@ -1254,15 +1392,168 @@ def _trigger_async_scan(strict_mode: bool = False) -> bool:
     return True
 
 
+def _format_profile_confirmation(rp: dict) -> str:
+    return (
+        f"Account Updated Successfully!\n"
+        f"Mode: {rp['account_mode']}\n"
+        f"Initial: ${rp['initial_balance']:,.2f} | Today Balance: ${rp['current_balance']:,.2f}\n"
+        f"Static Floor: ${rp['static_floor']:,.2f} | Cushion: ${rp['drawdown_cushion']:,.2f}\n"
+        f"Daily Profit Target: +${rp['daily_profit_target']:.2f} | Daily Loss Stop: -${rp['daily_loss_stop']:.2f}\n"
+        f"Active Risk Zone: {rp['zone']}\n"
+        f"Agent 4 Plans -> A: ${rp['tier_a_risk']:.0f} | A+: ${rp['tier_ap_risk']:.0f} | A++: ${rp['tier_app_risk']:.0f}"
+    )
+
+
+def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
+    """Process /set, /balance, /target, /mode, /status, /help commands from authorized Telegram user."""
+    parts = text.strip().split()
+    if not parts:
+        return
+    cmd = parts[0].lower().split("@")[0]
+    cfg = load_account_config()
+
+    try:
+        if cmd == "/set" and len(parts) >= 3:
+            cfg["current_balance"] = float(parts[1].replace("$", "").replace(",", ""))
+            cfg["daily_profit_target"] = float(parts[2].replace("$", "").replace(",", ""))
+            if len(parts) >= 4:
+                cfg["initial_balance"] = float(parts[3].replace("$", "").replace(",", ""))
+            saved = save_account_config(cfg)
+            rp = compute_dynamic_risk_profile(saved)
+            send_telegram_text(bot_token, chat_id, _format_profile_confirmation(rp))
+            _trigger_async_scan()
+        elif cmd == "/balance" and len(parts) >= 2:
+            cfg["current_balance"] = float(parts[1].replace("$", "").replace(",", ""))
+            saved = save_account_config(cfg)
+            rp = compute_dynamic_risk_profile(saved)
+            send_telegram_text(bot_token, chat_id, _format_profile_confirmation(rp))
+            _trigger_async_scan()
+        elif cmd == "/target" and len(parts) >= 2:
+            cfg["daily_profit_target"] = float(parts[1].replace("$", "").replace(",", ""))
+            saved = save_account_config(cfg)
+            rp = compute_dynamic_risk_profile(saved)
+            send_telegram_text(bot_token, chat_id, _format_profile_confirmation(rp))
+            _trigger_async_scan()
+        elif cmd == "/mode" and len(parts) >= 2:
+            m = parts[1].lower()
+            if m in ("alpha", "alpha_direct", "direct"):
+                cfg["account_mode"] = "ALPHA_DIRECT"
+                cfg["initial_balance"] = 2500.0
+                if cfg["current_balance"] > 3500.0:
+                    cfg["current_balance"] = 2500.0
+                cfg["daily_profit_target"] = 15.0
+            elif m in ("funded", "ftm_funded"):
+                cfg["account_mode"] = "FTM_FUNDED"
+                cfg["initial_balance"] = 5000.0
+                if cfg["current_balance"] < 3500.0:
+                    cfg["current_balance"] = 5000.0
+                cfg["daily_profit_target"] = 80.0
+            else:
+                cfg["account_mode"] = "FTM_EVAL"
+                cfg["initial_balance"] = 5000.0
+                if cfg["current_balance"] < 3500.0:
+                    cfg["current_balance"] = 5000.0
+                cfg["daily_profit_target"] = 80.0
+            saved = save_account_config(cfg)
+            rp = compute_dynamic_risk_profile(saved)
+            send_telegram_text(bot_token, chat_id, _format_profile_confirmation(rp))
+            _trigger_async_scan()
+        elif cmd == "/status":
+            rp = compute_dynamic_risk_profile(cfg)
+            today_key = datetime.datetime.now(ALGIERS_TZ).date().isoformat()
+            st = load_state(today_key)
+            msg = (
+                _format_profile_confirmation(rp)
+                + f"\n\nToday Stats: Alerts {st['alerts_today']}/4 | Losses {st['losses_today']}/2 | Realized PnL: ${st['realized_pnl']:+.2f}"
+            )
+            send_telegram_text(bot_token, chat_id, msg)
+        elif cmd in ("/help", "/start"):
+            help_txt = (
+                "4-Agent Account Control Commands:\n"
+                "/set 4800 80 -> Set Today Balance ($4800) & Daily Target (+$80)\n"
+                "/balance 4850 -> Update Today Balance only\n"
+                "/target 60 -> Update Daily Profit Target only\n"
+                "/mode ftm -> FTM Evaluation ($5K)\n"
+                "/mode funded -> FTM Funded ($5K Shield 1% <= $38)\n"
+                "/mode alpha -> Alpha Direct ($2.5K Risk <= $10, Target $15)\n"
+                "/status -> Show live Balance, Risk Plans & Today PnL"
+            )
+            send_telegram_text(bot_token, chat_id, help_txt)
+    except Exception as exc:
+        send_telegram_text(bot_token, chat_id, f"Command format error: {exc}\nExample: /set 4800 80")
+
+
+def _start_telegram_command_poller() -> None:
+    """Background thread polling Telegram bot commands strictly from the authorized user chat_id."""
+    global _TG_POLLER_STARTED
+    if _TG_POLLER_STARTED:
+        return
+    bot_token, auth_chat_id = load_telegram_credentials()
+    if not bot_token or not auth_chat_id:
+        return
+    _TG_POLLER_STARTED = True
+
+    def _poll() -> None:
+        offset = 0
+        # Skip stale old messages on startup
+        try:
+            url0 = f"https://api.telegram.org/bot{bot_token}/getUpdates?timeout=1"
+            with urllib.request.urlopen(url0, timeout=8) as r0:
+                d0 = json.loads(r0.read().decode("utf-8"))
+            if d0.get("ok") and d0.get("result"):
+                offset = d0["result"][-1]["update_id"] + 1
+        except Exception:
+            pass
+
+        while True:
+            try:
+                url = f"https://api.telegram.org/bot{bot_token}/getUpdates?timeout=25&offset={offset}"
+                with urllib.request.urlopen(url, timeout=35) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if data.get("ok"):
+                    for upd in data.get("result", []):
+                        offset = upd["update_id"] + 1
+                        msg = upd.get("message") or {}
+                        cid = str((msg.get("chat") or {}).get("id", ""))
+                        txt = str(msg.get("text", "")).strip()
+                        if cid == str(auth_chat_id) and txt.startswith("/"):
+                            _handle_telegram_command(txt, bot_token, auth_chat_id)
+            except Exception:
+                time.sleep(5)
+
+    threading.Thread(target=_poll, daemon=True).start()
+
+
 def _render_dashboard_html(st: dict | None) -> str:
-    """Render a Multi-Agent Control Room HTML dashboard."""
+    """Render a Multi-Agent Control Room HTML dashboard with live Balance & Daily Profit Target controls."""
+    cfg = load_account_config()
+    rp = compute_dynamic_risk_profile(cfg)
+    mode = rp["account_mode"]
+    form_html = (
+        "<form method='POST' action='/config' style='background:#161d2b;border:1px solid #2d3e58;padding:14px;border-radius:8px;margin:14px 0;display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;'>"
+        f"<div><label>Account Mode</label><br><select name='account_mode' style='padding:6px;background:#0e121a;color:#fff;border:1px solid #38bdf8;'>"
+        f"<option value='FTM_EVAL' {'selected' if mode=='FTM_EVAL' else ''}>FTM Evaluation ($5K)</option>"
+        f"<option value='FTM_FUNDED' {'selected' if mode=='FTM_FUNDED' else ''}>FTM Funded ($5K Shield 1%)</option>"
+        f"<option value='ALPHA_DIRECT' {'selected' if mode=='ALPHA_DIRECT' else ''}>Alpha Direct ($2.5K)</option>"
+        "</select></div>"
+        f"<div><label>Initial Size ($)</label><br><input name='initial_balance' type='number' step='1' value='{rp['initial_balance']:.0f}' style='width:95px;padding:6px;background:#0e121a;color:#fff;border:1px solid #2d3e58;'></div>"
+        f"<div><label>Today Balance ($)</label><br><input name='current_balance' type='number' step='0.01' value='{rp['current_balance']:.2f}' style='width:110px;padding:6px;background:#0e121a;color:#fff;border:1px solid #38bdf8;'></div>"
+        f"<div><label>Daily Profit Target ($)</label><br><input name='daily_profit_target' type='number' step='1' value='{rp['daily_profit_target']:.0f}' style='width:110px;padding:6px;background:#0e121a;color:#fff;border:1px solid #38bdf8;'></div>"
+        "<div><button type='submit' style='padding:7px 14px;background:#38bdf8;color:#0e121a;font-weight:bold;border:none;border-radius:4px;cursor:pointer;'>Save & Update 4 Agents</button></div>"
+        f"<div style='width:100%;font-size:12px;color:#93c5fd;'>"
+        f"<b>Active Zone:</b> {rp['zone']} | <b>Floor:</b> ${rp['static_floor']:,.0f} (Cushion ${rp['drawdown_cushion']:,.0f}) | "
+        f"<b>Daily Stop:</b> -${rp['daily_loss_stop']:.0f} | <b>Agent 4 Dynamic Plans:</b> A=${rp['tier_a_risk']:.0f} / A+=${rp['tier_ap_risk']:.0f} / A++=${rp['tier_app_risk']:.0f} "
+        f"| <i>Telegram: /set {rp['current_balance']:.0f} {rp['daily_profit_target']:.0f}</i></div>"
+        "</form>"
+    )
+
     if not st:
         body = "<p>Multi-Agent System warming up... Refresh or call <a href='/scan'>/scan</a>.</p>"
     else:
         rows_html = []
         for sym, a in st.get("agents", {}).items():
             if a.get("error"):
-                rows_html.append(f"<tr><td><b>{a.get('agent', sym)}</b></td><td colspan='6'>Error: {a['error']}</td></tr>")
+                rows_html.append(f"<tr><td><b>{a.get('agent', sym)}</b></td><td colspan='4'>Error: {a['error']}</td></tr>")
             else:
                 tot = a.get("total_strategies", 59 if sym == "XAUUSD" else 38)
                 rows_html.append(
@@ -1276,7 +1567,7 @@ def _render_dashboard_html(st: dict | None) -> str:
             f"<p><b>Algiers Time (GMT+1):</b> {st['now_algiers']} | "
             f"<b>News:</b> {st['news_status']} | "
             f"<b>Alerts:</b> {st['alerts_today']}/4 | <b>Losses:</b> {st['losses_today']}/2 | "
-            f"<b>PnL:</b> ${st['realized_pnl']:.2f}</p>"
+            f"<b>Today PnL:</b> ${st['realized_pnl']:+.2f} / Target +${rp['daily_profit_target']:.0f}</p>"
             f"<table><tr><th>Market</th><th>Agent 1: MarketWatcher</th><th>Agent 2: StrategyScout</th><th>Agent 3: CautiousRisk</th><th>Agent 4: ChiefExpert</th></tr>"
             f"{''.join(rows_html)}</table>"
         )
@@ -1285,18 +1576,18 @@ def _render_dashboard_html(st: dict | None) -> str:
         "<title>4-Agent Institutional Trading Desk (9 Markets | 4 Sessions)</title>"
         "<style>body{font-family:system-ui,sans-serif;background:#0e121a;color:#e5e7eb;padding:24px;max-width:1280px;margin:auto;}"
         "table{width:100%;border-collapse:collapse;margin:16px 0;}th,td{border:1px solid #2d3e58;padding:8px;text-align:left;font-size:12px;vertical-align:top;}"
-        "th{background:#161d2b;color:#38bdf8;}a{color:#38bdf8;}</style></head><body>"
+        "th{background:#161d2b;color:#38bdf8;}a{color:#38bdf8;}label{font-size:12px;color:#cbd5e1;}</style></head><body>"
         "<h2>4-Agent Institutional Desk: 1.MarketWatcher → 2.StrategyScout → 3.CautiousRisk → 4.ChiefExpert</h2>"
-        "<p>9 Markets (363 Strategies: Liquidity Sweep + Orderflow + Market Structure) | Asia + London + US AM + US PM + BTC 24/7 | Manual Entry Only | <=$25 Risk</p>"
-        f"{body}"
+        "<p>9 Markets (363 Strategies: Liquidity Sweep + Orderflow + Market Structure) | Asia + London + US AM + US PM + BTC 24/7 | Dynamic Balance & Target Engine</p>"
+        f"{form_html}{body}"
         "<p><a href='/scan'>Trigger /scan</a> | <a href='/scan-sync'>Sync /scan-sync</a> | "
-        "<a href='/test-telegram'>Send Telegram Briefing</a> | <a href='/health'>/health</a></p>"
+        "<a href='/config'>JSON /config</a> | <a href='/test-telegram'>Send Telegram Briefing</a> | <a href='/health'>/health</a></p>"
         "</body></html>"
     )
 
 
 def run_web_server(strict_mode: bool = False) -> None:
-    """Run fast non-blocking HTTP server + 24/7 multi-market scanner thread for Render."""
+    """Run fast non-blocking HTTP server + 24/7 multi-market scanner + Telegram command listener for Render."""
     port = int(os.environ.get("PORT", "10000"))
 
     class Handler(BaseHTTPRequestHandler):
@@ -1309,10 +1600,57 @@ def run_web_server(strict_mode: bool = False) -> None:
             self.send_header("Content-Type", "application/json")
             self.end_headers()
 
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/config":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw_body = self.rfile.read(length).decode("utf-8")
+                    ctype = self.headers.get("Content-Type", "")
+                    if "application/json" in ctype:
+                        data = json.loads(raw_body)
+                    else:
+                        parsed = urllib.parse.parse_qs(raw_body)
+                        data = {k: v[0] for k, v in parsed.items() if v}
+                    cur = load_account_config()
+                    cur.update(data)
+                    saved = save_account_config(cur)
+                    rp = compute_dynamic_risk_profile(saved)
+                    tok, cid = load_telegram_credentials()
+                    if tok and cid:
+                        send_telegram_text(tok, cid, _format_profile_confirmation(rp))
+                    _trigger_async_scan(strict_mode=strict_mode)
+                    if "application/json" in ctype:
+                        payload = json.dumps({"status": "ok", "profile": rp}, indent=2).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(payload)
+                    else:
+                        self.send_response(303)
+                        self.send_header("Location", "/")
+                        self.end_headers()
+                except Exception as exc:
+                    payload = json.dumps({"error": str(exc)}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path == "/health":
                 payload = json.dumps({"status": "ok", "service": "multi-market-london-retest"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+            elif path == "/config":
+                rp = compute_dynamic_risk_profile(load_account_config())
+                payload = json.dumps(rp, indent=2).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -1368,7 +1706,8 @@ def run_web_server(strict_mode: bool = False) -> None:
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     _trigger_async_scan(strict_mode=strict_mode)
     threading.Thread(target=run_daemon, args=(strict_mode,), daemon=True).start()
-    print(f"Render Multi-Market Web Scanner listening on 0.0.0.0:{port}")
+    _start_telegram_command_poller()
+    print(f"Render Multi-Market Web Scanner + Telegram Command Listener listening on 0.0.0.0:{port}")
     server.serve_forever()
 
 

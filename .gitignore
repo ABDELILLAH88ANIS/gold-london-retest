@@ -8,3 +8,5 @@ __pycache__/
 *.pyc
 .env
 *.log
+
+account_config.json
