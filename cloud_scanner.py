@@ -1300,6 +1300,15 @@ def run_web_server(strict_mode: bool = False) -> None:
     port = int(os.environ.get("PORT", "10000"))
 
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            """Support UptimeRobot/healthcheck HTTP HEAD requests with 200 OK (fixes 501 Not Implemented)."""
+            path = self.path.split("?", 1)[0]
+            if path in ("/scan", "/"):
+                _trigger_async_scan(strict_mode=strict_mode)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path == "/health":
