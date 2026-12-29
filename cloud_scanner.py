@@ -30,9 +30,11 @@ NEWS_CACHE_PATH = os.path.join(BASE_DIR, "news_cache.json")
 ALGIERS_TZ = datetime.timezone(datetime.timedelta(hours=1))
 
 _SCAN_LOCK = threading.Lock()
+_STATE_LOCK = threading.Lock()
 _LAST_STATUS: dict | None = None
 _NEWS_CACHE: dict = {"fetched_at": 0.0, "events": None, "last_fail_at": 0.0}
 _TG_POLLER_STARTED = False
+_ENTRY_WATCHER_STARTED = False
 
 
 def load_account_config() -> dict:
@@ -525,6 +527,45 @@ def fetch_live_gold_bars() -> tuple[list[dict], str]:
     return fetch_market_bars("XAUUSD")
 
 
+def fetch_live_price(market_key: str) -> tuple[float | None, str]:
+    """Fetch fast real-time spot/last price for entry-touch 'NOW' reminders with multi-provider failover."""
+    spec = MARKET_SPECS.get(market_key)
+    if not spec:
+        return None, "unknown_market"
+    for provider, sym in spec["feeds"]:
+        try:
+            if provider == "okx":
+                url = f"https://www.okx.com/api/v5/market/ticker?instId={sym}"
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                rows = data.get("data") or []
+                if rows and rows[0].get("last"):
+                    return float(rows[0]["last"]), f"OKX_{sym}"
+            elif provider == "yahoo":
+                url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(sym)}?interval=1m&range=1d"
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                res = payload["chart"]["result"][0]
+                meta_px = (res.get("meta") or {}).get("regularMarketPrice")
+                if meta_px is not None and float(meta_px) > 0:
+                    return float(meta_px), f"YAHOO_{sym}"
+                closes = [c for c in (res["indicators"]["quote"][0].get("close") or []) if c is not None]
+                if closes:
+                    return float(closes[-1]), f"YAHOO_{sym}"
+            else:
+                url = f"https://api.binance.com/api/v3/ticker/price?symbol={sym}"
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if data.get("price"):
+                    return float(data["price"]), f"BINANCE_{sym}"
+        except Exception:
+            continue
+    return None, "unavailable"
+
+
 def _load_weekly_news_events() -> tuple[list[dict] | None, str]:
     """Load ForexFactory weekly calendar with 6-hour memory/disk cache to avoid 429 rate limits."""
     now_ts = time.time()
@@ -629,23 +670,42 @@ def load_state(today_key: str) -> dict:
         "sessions_alerted_today": [],
         "used_psych_levels": [],
     }
-    if os.path.exists(STATE_PATH):
-        try:
-            with open(STATE_PATH, "r", encoding="utf-8") as fh:
-                st = json.load(fh)
-            if st.get("day_key") == today_key:
-                for k, v in default.items():
-                    st.setdefault(k, v)
-                return st
-        except Exception:
-            pass
+    with _STATE_LOCK:
+        if os.path.exists(STATE_PATH):
+            try:
+                with open(STATE_PATH, "r", encoding="utf-8") as fh:
+                    st = json.load(fh)
+                if st.get("day_key") == today_key:
+                    for k, v in default.items():
+                        st.setdefault(k, v)
+                    return st
+            except Exception:
+                pass
     return default
 
 
 def save_state(state: dict) -> None:
-    """Persist daily state to cloud_state.json."""
-    with open(STATE_PATH, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, indent=2)
+    """Persist daily state atomically to cloud_state.json while preserving live entry_alert_sent flags."""
+    with _STATE_LOCK:
+        if os.path.exists(STATE_PATH):
+            try:
+                with open(STATE_PATH, "r", encoding="utf-8") as fh:
+                    disk = json.load(fh)
+                if disk.get("day_key") == state.get("day_key"):
+                    sent_ids = {
+                        s.get("sig_id")
+                        for s in disk.get("active_signals", [])
+                        if s.get("sig_id") and s.get("entry_alert_sent")
+                    }
+                    for s in state.get("active_signals", []):
+                        if s.get("sig_id") in sent_ids:
+                            s["entry_alert_sent"] = True
+            except Exception:
+                pass
+        tmp_path = STATE_PATH + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+        os.replace(tmp_path, STATE_PATH)
 
 
 def log_cloud_signal_to_db(sig: dict, tg_msg: str) -> None:
@@ -1266,16 +1326,23 @@ def evaluate_once(
             sess_lbl = prop.get("session")
             if sess_lbl and sess_lbl not in state["sessions_alerted_today"]:
                 state["sessions_alerted_today"].append(sess_lbl)
+            now_epoch = time.time()
             state["active_signals"].append(
                 {
+                    "sig_id": f"{sym}_{prop['closed_bar_ts']}",
                     "symbol": sym,
                     "dir": prop["proposed_dir"],
                     "entry": prop["entry"],
                     "sl": prop["sl"],
                     "tp1": prop["tp1"],
                     "tp": prop["tp2"],
+                    "sl_dist": prop.get("sl_dist", abs(prop["entry"] - prop["sl"])),
+                    "lot": prop.get("lot", 0.01),
                     "risk_usd": prop.get("risk_usd", 25.0),
                     "plan": prop.get("risk_plan", "A"),
+                    "created_ts": now_epoch,
+                    "entry_watch_until": now_epoch + 45 * 60,
+                    "entry_alert_sent": False,
                     "hit_tp1": False,
                     "resolved": False,
                 }
@@ -1632,6 +1699,101 @@ def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
         send_telegram_text(bot_token, chat_id, f"خطأ في صيغة الأمر: {exc}\nمثال صحيح: /set 4800 80")
 
 
+def check_entry_price_reminders(dry_run: bool = False) -> list[dict]:
+    """Check pending approved signals against live market prices and send instant '<MARKET> <DIR> — NOW' alert on touch."""
+    now_alg = datetime.datetime.now(ALGIERS_TZ)
+    today_key = now_alg.date().isoformat()
+    state = load_state(today_key)
+    now_ts = time.time()
+
+    pending = [
+        s for s in state.get("active_signals", [])
+        if not s.get("resolved")
+        and not s.get("entry_alert_sent")
+        and s.get("entry_watch_until", 0) > now_ts
+        and now_ts >= s.get("created_ts", 0) + 12.0
+    ]
+    if not pending:
+        return []
+
+    bot_token, chat_id = load_telegram_credentials()
+    triggered: list[dict] = []
+    mark_done_ids: set[str] = set()
+
+    for sig in pending:
+        sym = sig["symbol"]
+        spec = MARKET_SPECS.get(sym)
+        if not spec:
+            continue
+        live_px, src = fetch_live_price(sym)
+        if live_px is None:
+            continue
+
+        digits = spec["digits"]
+        entry = float(sig["entry"])
+        sl = float(sig["sl"])
+        tp1 = float(sig.get("tp1", sig["tp"]))
+        sl_dist = float(sig.get("sl_dist", abs(entry - sl)))
+        tol = max(sl_dist * 0.12, (10 ** (-digits)) * 2.0)
+        d = sig["dir"]
+        sig_id = sig.get("sig_id") or f"{sym}_{entry}"
+
+        # Cancel silently if price already hit SL or TP1 before entry touch
+        if (d == "BUY" and (live_px <= sl or live_px >= tp1)) or (d == "SELL" and (live_px >= sl or live_px <= tp1)):
+            mark_done_ids.add(sig_id)
+            continue
+
+        touched = (d == "BUY" and live_px <= entry + tol) or (d == "SELL" and live_px >= entry - tol)
+        if not touched:
+            continue
+
+        now_msg = (
+            f"{sym} {d} — NOW ✅\n"
+            f"at {entry:.{digits}f} (Live: {live_px:.{digits}f})"
+        )
+        if not dry_run and bot_token and chat_id:
+            send_telegram_text(bot_token, chat_id, now_msg)
+        mark_done_ids.add(sig_id)
+        triggered.append({"sig_id": sig_id, "symbol": sym, "dir": d, "entry": entry, "live": live_px, "src": src, "msg": now_msg})
+
+    if mark_done_ids:
+        with _STATE_LOCK:
+            if os.path.exists(STATE_PATH):
+                try:
+                    with open(STATE_PATH, "r", encoding="utf-8") as fh:
+                        disk = json.load(fh)
+                    if disk.get("day_key") == today_key:
+                        for s in disk.get("active_signals", []):
+                            sid = s.get("sig_id") or f"{s.get('symbol')}_{s.get('entry')}"
+                            if sid in mark_done_ids:
+                                s["entry_alert_sent"] = True
+                        tmp_path = STATE_PATH + ".tmp"
+                        with open(tmp_path, "w", encoding="utf-8") as fh:
+                            json.dump(disk, fh, indent=2)
+                        os.replace(tmp_path, STATE_PATH)
+                except Exception:
+                    pass
+    return triggered
+
+
+def _start_entry_price_watcher() -> None:
+    """Background 15-second real-time price watcher for pending entry 'NOW' reminders (zero API calls when idle)."""
+    global _ENTRY_WATCHER_STARTED
+    if _ENTRY_WATCHER_STARTED:
+        return
+    _ENTRY_WATCHER_STARTED = True
+
+    def _watch() -> None:
+        while True:
+            try:
+                check_entry_price_reminders(dry_run=False)
+            except Exception as exc:
+                print(f"[EntryWatcher error] {exc}")
+            time.sleep(15)
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
 def _start_telegram_command_poller() -> None:
     """Background thread registering '/' command menu and polling commands/buttons from authorized user."""
     global _TG_POLLER_STARTED
@@ -1878,7 +2040,8 @@ def run_web_server(strict_mode: bool = False) -> None:
     _trigger_async_scan(strict_mode=strict_mode)
     threading.Thread(target=run_daemon, args=(strict_mode,), daemon=True).start()
     _start_telegram_command_poller()
-    print(f"Render Multi-Market Web Scanner + Telegram Command Listener listening on 0.0.0.0:{port}")
+    _start_entry_price_watcher()
+    print(f"Render Multi-Market Web Scanner + Telegram Listener + Entry NOW Watcher listening on 0.0.0.0:{port}")
     server.serve_forever()
 
 
