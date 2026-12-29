@@ -1404,8 +1404,75 @@ def _format_profile_confirmation(rp: dict) -> str:
     )
 
 
+def _tg_api_post(bot_token: str, method: str, payload_dict: dict) -> dict:
+    """Call Telegram Bot API with JSON body safely."""
+    url = f"https://api.telegram.org/bot{bot_token}/{method}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload_dict).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _register_telegram_commands(bot_token: str) -> None:
+    """Register the official Telegram '/' Command Menu button in @anisgoldbot."""
+    commands = [
+        {"command": "menu", "description": "فتح القائمة الرئيسية والأزرار السريعة"},
+        {"command": "set", "description": "ضبط الرصيد والهدف اليومي (مثال: /set 4800 80)"},
+        {"command": "balance", "description": "تحديث رصيد الحساب اليوم (مثال: /balance 4850)"},
+        {"command": "target", "description": "تحديث هدف الربح اليومي (مثال: /target 60)"},
+        {"command": "mode", "description": "تغيير الحساب: ftm | funded | alpha"},
+        {"command": "status", "description": "عرض الرصيد، خطط اللوت، وربح اليوم"},
+        {"command": "scan", "description": "فحص فوري للأسواق الـ 9 وإرسال التقرير"},
+        {"command": "help", "description": "شرح جميع الأوامر"},
+    ]
+    try:
+        _tg_api_post(bot_token, "setMyCommands", {"commands": commands})
+    except Exception as exc:
+        print(f"[Telegram setMyCommands error] {exc}")
+
+
+def _send_telegram_menu(bot_token: str, chat_id: str, rp: dict) -> None:
+    """Send interactive one-tap control menu inside Telegram."""
+    text = (
+        f"لوحة تحكم الوكلاء الأربعة (4-Agent Desk)\n"
+        f"الوضع: {rp['account_mode']} | الرصيد: ${rp['current_balance']:,.2f}\n"
+        f"الهدف اليومي: +${rp['daily_profit_target']:.0f} | الوقف: -${rp['daily_loss_stop']:.0f}\n"
+        f"الخطط: A=${rp['tier_a_risk']:.0f} | A+=${rp['tier_ap_risk']:.0f} | A++=${rp['tier_app_risk']:.0f}\n\n"
+        "اختر من الأزرار بالأسفل أو أرسل:\n"
+        "/set 4800 80 (الرصيد ثم الهدف اليومي)"
+    )
+    keyboard = {
+        "inline_keyboard": [
+            [
+                {"text": "📊 حالة الحساب (/status)", "callback_data": "cmd_status"},
+                {"text": "🔍 فحص الأسواق (/scan)", "callback_data": "cmd_scan"},
+            ],
+            [
+                {"text": "🏆 FTM تقييم ($5K)", "callback_data": "mode_ftm"},
+                {"text": "🔒 FTM ممول (Shield)", "callback_data": "mode_funded"},
+            ],
+            [
+                {"text": "🎯 Alpha Direct ($2.5K)", "callback_data": "mode_alpha"},
+                {"text": "❓ شرح الأوامر (/help)", "callback_data": "cmd_help"},
+            ],
+        ]
+    }
+    try:
+        _tg_api_post(
+            bot_token,
+            "sendMessage",
+            {"chat_id": str(chat_id), "text": text, "reply_markup": keyboard},
+        )
+    except Exception:
+        send_telegram_text(bot_token, chat_id, text)
+
+
 def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
-    """Process /set, /balance, /target, /mode, /status, /help commands from authorized Telegram user."""
+    """Process /menu, /set, /balance, /target, /mode, /status, /scan, /help commands from authorized Telegram user."""
     parts = text.strip().split()
     if not parts:
         return
@@ -1413,7 +1480,10 @@ def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
     cfg = load_account_config()
 
     try:
-        if cmd == "/set" and len(parts) >= 3:
+        if cmd in ("/menu", "/start"):
+            rp = compute_dynamic_risk_profile(cfg)
+            _send_telegram_menu(bot_token, chat_id, rp)
+        elif cmd == "/set" and len(parts) >= 3:
             cfg["current_balance"] = float(parts[1].replace("$", "").replace(",", ""))
             cfg["daily_profit_target"] = float(parts[2].replace("$", "").replace(",", ""))
             if len(parts) >= 4:
@@ -1422,18 +1492,28 @@ def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
             rp = compute_dynamic_risk_profile(saved)
             send_telegram_text(bot_token, chat_id, _format_profile_confirmation(rp))
             _trigger_async_scan()
+        elif cmd == "/set":
+            send_telegram_text(
+                bot_token,
+                chat_id,
+                "أرسل الأمر متبوعاً برصيد اليوم ثم الهدف اليومي، مثال:\n/set 4800 80\nأو لـ Alpha:\n/set 2500 15 2500",
+            )
         elif cmd == "/balance" and len(parts) >= 2:
             cfg["current_balance"] = float(parts[1].replace("$", "").replace(",", ""))
             saved = save_account_config(cfg)
             rp = compute_dynamic_risk_profile(saved)
             send_telegram_text(bot_token, chat_id, _format_profile_confirmation(rp))
             _trigger_async_scan()
+        elif cmd == "/balance":
+            send_telegram_text(bot_token, chat_id, "أرسل رصيد اليوم بعد الأمر، مثال:\n/balance 4850")
         elif cmd == "/target" and len(parts) >= 2:
             cfg["daily_profit_target"] = float(parts[1].replace("$", "").replace(",", ""))
             saved = save_account_config(cfg)
             rp = compute_dynamic_risk_profile(saved)
             send_telegram_text(bot_token, chat_id, _format_profile_confirmation(rp))
             _trigger_async_scan()
+        elif cmd == "/target":
+            send_telegram_text(bot_token, chat_id, "أرسل هدف الربح اليومي بعد الأمر، مثال:\n/target 80")
         elif cmd == "/mode" and len(parts) >= 2:
             m = parts[1].lower()
             if m in ("alpha", "alpha_direct", "direct"):
@@ -1458,6 +1538,15 @@ def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
             rp = compute_dynamic_risk_profile(saved)
             send_telegram_text(bot_token, chat_id, _format_profile_confirmation(rp))
             _trigger_async_scan()
+        elif cmd == "/mode":
+            send_telegram_text(
+                bot_token,
+                chat_id,
+                "اختر نوع الحساب:\n/mode ftm (تقييم $5K)\n/mode funded (ممول $5K Shield)\n/mode alpha (Alpha Direct $2.5K)",
+            )
+        elif cmd == "/scan":
+            send_telegram_text(bot_token, chat_id, "جاري فحص الأسواق الـ 9 عبر الوكلاء الأربعة...")
+            _safe_evaluate(dry_run=True, send_brief_now=True)
         elif cmd == "/status":
             rp = compute_dynamic_risk_profile(cfg)
             today_key = datetime.datetime.now(ALGIERS_TZ).date().isoformat()
@@ -1467,24 +1556,26 @@ def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
                 + f"\n\nToday Stats: Alerts {st['alerts_today']}/4 | Losses {st['losses_today']}/2 | Realized PnL: ${st['realized_pnl']:+.2f}"
             )
             send_telegram_text(bot_token, chat_id, msg)
-        elif cmd in ("/help", "/start"):
+        elif cmd == "/help":
             help_txt = (
-                "4-Agent Account Control Commands:\n"
-                "/set 4800 80 -> Set Today Balance ($4800) & Daily Target (+$80)\n"
-                "/balance 4850 -> Update Today Balance only\n"
-                "/target 60 -> Update Daily Profit Target only\n"
-                "/mode ftm -> FTM Evaluation ($5K)\n"
-                "/mode funded -> FTM Funded ($5K Shield 1% <= $38)\n"
-                "/mode alpha -> Alpha Direct ($2.5K Risk <= $10, Target $15)\n"
-                "/status -> Show live Balance, Risk Plans & Today PnL"
+                "قائمة أوامر الوكلاء الأربعة:\n"
+                "/menu -> القائمة الرئيسية بالأزرار\n"
+                "/set 4800 80 -> ضبط الرصيد ($4800) والهدف اليومي (+$80)\n"
+                "/balance 4850 -> تحديث الرصيد فقط\n"
+                "/target 60 -> تحديث الهدف اليومي فقط\n"
+                "/mode ftm -> تحدي FTM تقييم ($5K)\n"
+                "/mode funded -> حساب FTM ممول (Shield <= $38)\n"
+                "/mode alpha -> حساب Alpha Direct ($2.5K <= $10)\n"
+                "/status -> حالة الحساب وخطط اللوت النشطة\n"
+                "/scan -> فحص فوري للأسواق الـ 9"
             )
             send_telegram_text(bot_token, chat_id, help_txt)
     except Exception as exc:
-        send_telegram_text(bot_token, chat_id, f"Command format error: {exc}\nExample: /set 4800 80")
+        send_telegram_text(bot_token, chat_id, f"خطأ في صيغة الأمر: {exc}\nمثال صحيح: /set 4800 80")
 
 
 def _start_telegram_command_poller() -> None:
-    """Background thread polling Telegram bot commands strictly from the authorized user chat_id."""
+    """Background thread registering '/' command menu and polling commands/buttons from authorized user."""
     global _TG_POLLER_STARTED
     if _TG_POLLER_STARTED:
         return
@@ -1492,10 +1583,10 @@ def _start_telegram_command_poller() -> None:
     if not bot_token or not auth_chat_id:
         return
     _TG_POLLER_STARTED = True
+    _register_telegram_commands(bot_token)
 
     def _poll() -> None:
         offset = 0
-        # Skip stale old messages on startup
         try:
             url0 = f"https://api.telegram.org/bot{bot_token}/getUpdates?timeout=1"
             with urllib.request.urlopen(url0, timeout=8) as r0:
@@ -1505,6 +1596,14 @@ def _start_telegram_command_poller() -> None:
         except Exception:
             pass
 
+        cb_map = {
+            "cmd_status": "/status",
+            "cmd_scan": "/scan",
+            "cmd_help": "/help",
+            "mode_ftm": "/mode ftm",
+            "mode_funded": "/mode funded",
+            "mode_alpha": "/mode alpha",
+        }
         while True:
             try:
                 url = f"https://api.telegram.org/bot{bot_token}/getUpdates?timeout=25&offset={offset}"
@@ -1513,11 +1612,22 @@ def _start_telegram_command_poller() -> None:
                 if data.get("ok"):
                     for upd in data.get("result", []):
                         offset = upd["update_id"] + 1
-                        msg = upd.get("message") or {}
-                        cid = str((msg.get("chat") or {}).get("id", ""))
-                        txt = str(msg.get("text", "")).strip()
-                        if cid == str(auth_chat_id) and txt.startswith("/"):
-                            _handle_telegram_command(txt, bot_token, auth_chat_id)
+                        if "callback_query" in upd:
+                            cq = upd["callback_query"]
+                            cid = str(((cq.get("message") or {}).get("chat") or {}).get("id", ""))
+                            cb_data = str(cq.get("data", ""))
+                            try:
+                                _tg_api_post(bot_token, "answerCallbackQuery", {"callback_query_id": cq["id"]})
+                            except Exception:
+                                pass
+                            if cid == str(auth_chat_id) and cb_data in cb_map:
+                                _handle_telegram_command(cb_map[cb_data], bot_token, auth_chat_id)
+                        elif "message" in upd:
+                            msg = upd.get("message") or {}
+                            cid = str((msg.get("chat") or {}).get("id", ""))
+                            txt = str(msg.get("text", "")).strip()
+                            if cid == str(auth_chat_id) and txt.startswith("/"):
+                                _handle_telegram_command(txt, bot_token, auth_chat_id)
             except Exception:
                 time.sleep(5)
 
