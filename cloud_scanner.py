@@ -208,7 +208,9 @@ MARKET_SPECS: dict[str, dict] = {
         "contract_val": 100.0,
         "max_lot": 0.08,
         "lot_step": 0.01,
-        "feeds": [("okx", "PAXG-USDT"), ("yahoo", "GC=F"), ("binance", "PAXGUSDT")],
+        "swissquote": ("XAU", "USD"),
+        "max_spot_basis": 35.0,
+        "feeds": [("okx", "XAUT-USDT"), ("okx", "PAXG-USDT"), ("yahoo", "GC=F"), ("binance", "PAXGUSDT")],
     },
     "EURUSD": {
         "label": "EUR/USD",
@@ -229,6 +231,8 @@ MARKET_SPECS: dict[str, dict] = {
         "contract_val": 100000.0,
         "max_lot": 0.60,
         "lot_step": 0.01,
+        "swissquote": ("EUR", "USD"),
+        "max_spot_basis": 0.0030,
         "feeds": [("yahoo", "EURUSD=X"), ("binance", "EURUSDT")],
     },
     "GBPUSD": {
@@ -250,6 +254,8 @@ MARKET_SPECS: dict[str, dict] = {
         "contract_val": 100000.0,
         "max_lot": 0.60,
         "lot_step": 0.01,
+        "swissquote": ("GBP", "USD"),
+        "max_spot_basis": 0.0035,
         "feeds": [("yahoo", "GBPUSD=X")],
     },
     "US100": {
@@ -271,7 +277,7 @@ MARKET_SPECS: dict[str, dict] = {
         "contract_val": 1.0,
         "max_lot": 1.50,
         "lot_step": 0.01,
-        "feeds": [("yahoo", "NQ=F")],
+        "feeds": [("yahoo", "^NDX"), ("yahoo", "NQ=F")],
     },
     "US30": {
         "label": "Dow Jones 30 (US30)",
@@ -292,7 +298,7 @@ MARKET_SPECS: dict[str, dict] = {
         "contract_val": 1.0,
         "max_lot": 1.50,
         "lot_step": 0.01,
-        "feeds": [("yahoo", "YM=F")],
+        "feeds": [("yahoo", "^DJI"), ("yahoo", "YM=F")],
     },
     "US500": {
         "label": "S&P 500 (US500)",
@@ -313,7 +319,7 @@ MARKET_SPECS: dict[str, dict] = {
         "contract_val": 1.0,
         "max_lot": 1.50,
         "lot_step": 0.01,
-        "feeds": [("yahoo", "ES=F")],
+        "feeds": [("yahoo", "^GSPC"), ("yahoo", "ES=F")],
     },
     "GER40": {
         "label": "DAX 40 (GER40)",
@@ -476,8 +482,24 @@ def _fetch_binance(symbol: str) -> tuple[list[dict], str]:
     return compute_indicators(bars), f"BINANCE_{symbol}"
 
 
+def _fetch_swissquote_spot(base: str, quote: str) -> tuple[float | None, str]:
+    """Fetch 0-second-delay institutional Spot Bid/Ask mid price matching MT5 Spot (XAUUSD, EURUSD, GBPUSD)."""
+    url = f"https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/{base}/{quote}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, list) and data:
+        prices = data[0].get("spreadProfilePrices") or []
+        if prices:
+            bid = float(prices[0]["bid"])
+            ask = float(prices[0]["ask"])
+            if bid > 0 and ask > 0:
+                return round((bid + ask) / 2.0, 5), f"SWISSQUOTE_{base}{quote}"
+    return None, "swissquote_empty"
+
+
 def _fetch_yahoo(symbol: str) -> tuple[list[dict], str]:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=15m&range=10d"
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?interval=15m&range=15d"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=6) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
@@ -489,6 +511,9 @@ def _fetch_yahoo(symbol: str) -> tuple[list[dict], str]:
         if None in (o, h, l, c):
             continue
         dt = datetime.datetime.fromtimestamp(t, ALGIERS_TZ)
+        # Strip Yahoo's unaligned live-tick pseudo-bar (e.g. 18:58:25) so bars[-2] is ALWAYS the true closed M15 candle
+        if dt.minute % 15 != 0 or dt.second != 0:
+            continue
         bars.append(
             {
                 "dt": dt,
@@ -504,7 +529,7 @@ def _fetch_yahoo(symbol: str) -> tuple[list[dict], str]:
 
 
 def fetch_market_bars(market_key: str) -> tuple[list[dict], str]:
-    """Fetch M15 bars for a market with automatic multi-provider failover."""
+    """Fetch M15 bars with multi-provider failover + automatic real-time Swissquote Spot calibration for exact MT5 pricing."""
     spec = MARKET_SPECS[market_key]
     errors = []
     for provider, sym in spec["feeds"]:
@@ -516,6 +541,25 @@ def fetch_market_bars(market_key: str) -> tuple[list[dict], str]:
             else:
                 bars, src = _fetch_binance(sym)
             if len(bars) >= 60:
+                # Calibrate Spot FX/Gold bars to exact 0s-lag Swissquote MT5 Spot price (fixes PAXG/XAUT offset!)
+                sq = spec.get("swissquote")
+                if sq:
+                    try:
+                        spot_px, _ = _fetch_swissquote_spot(sq[0], sq[1])
+                        if spot_px is not None:
+                            basis = spot_px - bars[-1]["c"]
+                            max_b = float(spec.get("max_spot_basis", 35.0))
+                            if abs(basis) <= max_b and abs(basis) > 0:
+                                digits = spec["digits"]
+                                for b in bars:
+                                    b["o"] = round(b["o"] + basis, digits)
+                                    b["h"] = round(b["h"] + basis, digits)
+                                    b["l"] = round(b["l"] + basis, digits)
+                                    b["c"] = round(b["c"] + basis, digits)
+                                bars = compute_indicators(bars)
+                                src = f"{src}+SPOT({basis:+.{min(digits, 2)}f})"
+                    except Exception:
+                        pass
                 return bars, src
         except Exception as exc:
             errors.append(f"{provider}:{sym} -> {exc}")
@@ -528,10 +572,19 @@ def fetch_live_gold_bars() -> tuple[list[dict], str]:
 
 
 def fetch_live_price(market_key: str) -> tuple[float | None, str]:
-    """Fetch fast real-time spot/last price for entry-touch 'NOW' reminders with multi-provider failover."""
+    """Fetch 0-second-delay real-time Spot/Cash price matching MT5 with multi-provider failover."""
     spec = MARKET_SPECS.get(market_key)
     if not spec:
         return None, "unknown_market"
+    # Priority 1: Swissquote institutional real-time Spot (XAUUSD, EURUSD, GBPUSD — 0.0s lag!)
+    sq = spec.get("swissquote")
+    if sq:
+        try:
+            px, src = _fetch_swissquote_spot(sq[0], sq[1])
+            if px is not None and px > 0:
+                return px, src
+        except Exception:
+            pass
     for provider, sym in spec["feeds"]:
         try:
             if provider == "okx":
@@ -1293,6 +1346,17 @@ def evaluate_once(
 
     for prop in approved:
         sym = prop["symbol"]
+        # Real-time live-price slippage guard: never alert if price already ran away (>=40% SL toward TP1) or hit SL!
+        live_px, _ = fetch_live_price(sym)
+        if live_px is not None:
+            sl_d = max(float(prop.get("sl_dist", abs(prop["entry"] - prop["sl"]))), 1e-9)
+            d_dir = prop["proposed_dir"]
+            if (d_dir == "BUY" and (live_px <= prop["sl"] or live_px >= prop["entry"] + sl_d * 0.40)) or (
+                d_dir == "SELL" and (live_px >= prop["sl"] or live_px <= prop["entry"] - sl_d * 0.40)
+            ):
+                prop["telegram_delivery"] = f"skipped_slippage(live={live_px})"
+                prop["manager_decision"] = f"SKIPPED: Live price {live_px} already moved away from entry {prop['entry']}"
+                continue
         tg_msg = prop["telegram_message"]
         if not dry_run and bot_token and chat_id:
             _, info = send_telegram_text(bot_token, chat_id, tg_msg)
@@ -1434,10 +1498,10 @@ def evaluate_once(
 
 
 def seconds_until_next_m15_close(now_utc: datetime.datetime) -> float:
-    """Sleep accurately until 8 seconds after the next 15-minute candle boundary."""
+    """Sleep accurately until 4 seconds after the next 15-minute candle boundary."""
     next_min = ((now_utc.minute // 15) + 1) * 15
-    target = now_utc.replace(minute=0, second=8, microsecond=0) + datetime.timedelta(minutes=next_min)
-    return max(5.0, (target - now_utc).total_seconds())
+    target = now_utc.replace(minute=0, second=4, microsecond=0) + datetime.timedelta(minutes=next_min)
+    return max(3.0, (target - now_utc).total_seconds())
 
 
 def _safe_evaluate(

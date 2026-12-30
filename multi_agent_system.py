@@ -1194,7 +1194,7 @@ class Agent3_CautiousRiskGuardian:
         in_window = (
             bar_dt.date() == today_date
             and session_label is not None
-            and (now_alg - bar_dt).total_seconds() <= 2700
+            and (now_alg - bar_dt).total_seconds() <= 1260
         )
         if not in_window:
             if sym == "BTCUSD":
