@@ -1385,8 +1385,7 @@ def evaluate_once(
         if not dry_run:
             state["alerts_today"] += 1
             state["last_alert_bar_by_sym"][sym] = prop["closed_bar_ts"]
-            if sym not in state["symbols_alerted_today"]:
-                state["symbols_alerted_today"].append(sym)
+            state["symbols_alerted_today"].append(sym)
             sess_lbl = prop.get("session")
             if sess_lbl and sess_lbl not in state["sessions_alerted_today"]:
                 state["sessions_alerted_today"].append(sess_lbl)
@@ -1741,7 +1740,7 @@ def _handle_telegram_command(text: str, bot_token: str, chat_id: str) -> None:
             st = load_state(today_key)
             msg = (
                 _format_profile_confirmation(rp)
-                + f"\n\nToday Stats: Alerts {st['alerts_today']}/4 | Losses {st['losses_today']}/2 | Realized PnL: ${st['realized_pnl']:+.2f}"
+                + f"\n\nToday Stats: Alerts {st['alerts_today']}/5 | Losses {st['losses_today']}/2 | Realized PnL: ${st['realized_pnl']:+.2f}"
             )
             send_telegram_text(bot_token, chat_id, msg)
         elif cmd == "/help":
@@ -1963,7 +1962,7 @@ def _render_dashboard_html(st: dict | None) -> str:
         body = (
             f"<p><b>Algiers Time (GMT+1):</b> {st['now_algiers']} | "
             f"<b>News:</b> {st['news_status']} | "
-            f"<b>Alerts:</b> {st['alerts_today']}/4 | <b>Losses:</b> {st['losses_today']}/2 | "
+            f"<b>Alerts:</b> {st['alerts_today']}/5 | <b>Losses:</b> {st['losses_today']}/2 | "
             f"<b>Today PnL:</b> ${st['realized_pnl']:+.2f} / Target +${rp['daily_profit_target']:.0f}</p>"
             f"<table><tr><th>Market</th><th>Agent 1: MarketWatcher</th><th>Agent 2: StrategyScout</th><th>Agent 3: CautiousRisk</th><th>Agent 4: ChiefExpert</th></tr>"
             f"{''.join(rows_html)}</table>"

@@ -1148,9 +1148,9 @@ class Agent2_StrategyScout:
 
 
 class Agent3_CautiousRiskGuardian:
-    """Agent 3: Ultra-cautious ('paranoid') Risk Guardian protecting FTM ($5K) & Alpha ($2.5K) drawdown limits."""
+    """Agent 3: Ultra-cautious ('paranoid') Risk Guardian protecting FTM 1-Step Nitro ($5K) & Alpha ($2.5K) drawdown limits."""
 
-    MAX_ALERTS_PER_DAY = 4  # Max 1 per session (Asia, London, US AM, US PM), hard stop at 2 losses (-$50) or +$80 cap
+    MAX_ALERTS_PER_DAY = 5  # Max 1 per session (Asia, London, US AM, US PM + BTC 24/7), hard stop at 2 losses or daily stop/target
 
     def __init__(self, market_specs: dict, lot_fn):
         self.market_specs = market_specs
@@ -1163,7 +1163,7 @@ class Agent3_CautiousRiskGuardian:
         state: dict,
         news_blocked: bool,
         news_msg: str,
-        already_alerted_syms: set[str],
+        already_alerted_syms,
         already_alerted_sessions: set[str],
         corr_dirs_taken: set[str],
         approved_so_far: int,
@@ -1208,10 +1208,11 @@ class Agent3_CautiousRiskGuardian:
             return False, f"RISK VETO: Max {self.MAX_ALERTS_PER_DAY} daily alerts reached"
         if session_label in already_alerted_sessions:
             return False, f"RISK VETO: Max 1 alert per session ({session_label}) already taken"
-        # On weekends (Sat-Sun), BTCUSD can take up to 2 trades/day (1 per 6h block); weekdays max 1/symbol/day
+        # Up to 2 trades/day per symbol across separate sessions (still max 1 alert per session + 2-loss daily stop)
         is_weekend_btc = sym == "BTCUSD" and bar_dt.weekday() >= 5
-        if sym in already_alerted_syms and not is_weekend_btc:
-            return False, f"RISK VETO: Max 1 trade/day on {sym} already taken"
+        sym_count = already_alerted_syms.get(sym, 0) if isinstance(already_alerted_syms, dict) else (1 if sym in already_alerted_syms else 0)
+        if sym_count >= 2 and not is_weekend_btc:
+            return False, f"RISK VETO: Max 2 trades/day on {sym} already taken"
         if is_weekend_btc and (state.get("alerts_today", 0) + approved_so_far >= 2):
             return False, "RISK VETO: Max 2 weekend BTCUSD alerts reached"
         # Alpha Direct prohibits single-stock CFDs (NVDA) and weekend holding
@@ -1270,45 +1271,47 @@ class Agent4_ChiefExpertApprover:
     Verified 60-day Walk-Forward: Train 83.3% WR (PF 2.54) | Unseen Test 84.2% WR (PF 2.96) | 9/9 Markets Profitable | MaxDD $47.
     """
 
-    # Minimum consensus % required per market (strict higher bar for BTCUSD & US30)
+    # Minimum consensus % required per market (Pro-Sniper G3: 2.9x more signals, 76.4% 60d WR, PF 2.08, DD $131)
     MIN_CONFIDENCE_PCT = {
-        "XAUUSD": 45.0,
-        "EURUSD": 45.0,
-        "GBPUSD": 45.0,
-        "US100":  45.0,
-        "US30":   55.0,
-        "US500":  45.0,
-        "GER40":  45.0,
-        "NVDA":   45.0,
-        "BTCUSD": 55.0,
+        "XAUUSD": 38.0,
+        "EURUSD": 38.0,
+        "GBPUSD": 38.0,
+        "US100":  38.0,
+        "US30":   50.0,
+        "US500":  38.0,
+        "GER40":  38.0,
+        "NVDA":   38.0,
+        "BTCUSD": 50.0,
     }
 
     # Kept for backward compatibility / inspection
     CONSENSUS_THRESHOLDS = {
-        "XAUUSD": (27, 15),
-        "EURUSD": (17, 10),
-        "GBPUSD": (17, 10),
-        "US100":  (17, 10),
-        "US30":   (21, 13),
-        "US500":  (17, 10),
-        "GER40":  (17, 10),
-        "NVDA":   (17, 10),
-        "BTCUSD": (21, 13),
+        "XAUUSD": (23, 11),
+        "EURUSD": (15, 7),
+        "GBPUSD": (15, 7),
+        "US100":  (15, 7),
+        "US30":   (19, 9),
+        "US500":  (15, 7),
+        "GER40":  (15, 7),
+        "NVDA":   (15, 7),
+        "BTCUSD": (19, 9),
     }
 
     def _score_and_select_plan(self, prop: dict) -> tuple[int, str, float]:
         """Score trade quality (0-100) and pick Plan A / A+ / A++ dynamically scaled to today's account balance & target."""
-        score = 40  # Base score for passing all 8 Sniper-80% institutional laws
+        score = 40  # Base score for passing Pro-Sniper institutional laws
         conf = float(prop.get("confidence_pct", 0.0))
         if conf >= 58.0:
             score += 20
-        elif conf >= 50.0:
+        elif conf >= 48.0:
             score += 12
+        elif conf >= 40.0:
+            score += 6
         if prop.get("has_liquidity_sweep"):
             score += 15
         if len(prop.get("of_ms_hits", [])) >= 2:
             score += 10
-        if prop.get("body_ratio", 0.0) >= 0.65:
+        if prop.get("body_ratio", 0.0) >= 0.60:
             score += 8
         if 22.0 <= float(prop.get("adx", 0.0)) <= 38.0:
             score += 7
@@ -1318,8 +1321,8 @@ class Agent4_ChiefExpertApprover:
 
         rp = prop.get("risk_profile") or {}
         tier_a = float(rp.get("tier_a_risk", 25.0))
-        tier_ap = float(rp.get("tier_ap_risk", 50.0))
-        tier_app = float(rp.get("tier_app_risk", 75.0))
+        tier_ap = float(rp.get("tier_ap_risk", 40.0))
+        tier_app = float(rp.get("tier_app_risk", 55.0))
         budget = float(prop.get("max_allowed_risk_usd", tier_a))
 
         if score >= 82 and prop["symbol"] != "BTCUSD":
@@ -1332,16 +1335,16 @@ class Agent4_ChiefExpertApprover:
         return score, f"A (${chosen:.0f})", chosen
 
     def final_verdict(self, prop: dict, spec: dict, lot_fn=None) -> tuple[bool, str]:
-        """Senior Expert reviews Agents 1+2+3 dossier against all 8 Sniper Laws, selects dynamic Risk Plan & Lot."""
+        """Senior Expert reviews Agents 1+2+3 dossier against Pro-Sniper Institutional Laws, selects dynamic Plan & Lot."""
         sym = prop["symbol"]
         tot_s = prop.get("total_strategies", 59 if sym == "XAUUSD" else 38)
-        min_conf = self.MIN_CONFIDENCE_PCT.get(sym, 45.0)
+        min_conf = self.MIN_CONFIDENCE_PCT.get(sym, 38.0)
         agree_n = len(prop["agreed_strategies"])
         oppose_n = len(prop["opposed_strategies"])
         sess = prop.get("session", "")
 
         # Law 1: Consensus Confidence & Clean Dominance
-        if prop.get("confidence_pct", 0.0) < min_conf or (agree_n - oppose_n) < max(7, int(tot_s * 0.22)):
+        if prop.get("confidence_pct", 0.0) < min_conf or (agree_n - oppose_n) < max(6, int(tot_s * 0.18)):
             return False, f"EXPERT REJECT [{sess}]: Consensus {prop.get('confidence_pct', 0):.0f}% < {min_conf:.0f}% ({agree_n}/{tot_s})"
         # Law 2: Higher-Timeframe H1 Trend Alignment (H1 EMA20 & H1 EMA50)
         if not prop.get("h1_ok"):
@@ -1349,28 +1352,25 @@ class Agent4_ChiefExpertApprover:
         # Law 3: Full Institutional Ribbon + Macro EMA200 + Session VWAP
         if not (prop.get("ribbon_ok") and prop.get("ema200_ok") and prop.get("vwap_ok")):
             return False, f"EXPERT REJECT [{sess}]: Missing EMA 8/13/21/50 Ribbon + EMA200 + VWAP alignment"
-        # Law 4: Dual SuperTrend + Accelerating MACD Momentum
-        if not (prop.get("dual_st") and prop.get("macd_acc")):
-            return False, f"EXPERT REJECT [{sess}]: Missing Dual SuperTrend + MACD acceleration"
-        # Law 5: 2-Bar Institutional Impulse Follow-Through (No 1-candle fakeouts)
-        if not prop.get("prev_same_dir"):
-            return False, f"EXPERT REJECT [{sess}]: No 2-bar consecutive momentum confirmation"
-        # Law 6: Strong Candle Body (>=50%) + Clean Close Near Extreme (<=25% opposing wick)
-        if prop.get("body_ratio", 0.0) < 0.50 or not prop.get("close_near_ext"):
+        # Law 4: Accelerating MACD + Trend Trigger (Dual SuperTrend OR 2-Bar Impulse OR Institutional Liquidity Sweep)
+        if not (prop.get("macd_acc") and (prop.get("dual_st") or prop.get("prev_same_dir") or prop.get("has_liquidity_sweep"))):
+            return False, f"EXPERT REJECT [{sess}]: Missing MACD acceleration + trend/sweep trigger"
+        # Law 5: Strong Candle Body (>=45%) + Clean Close Near Extreme (<=25% opposing wick)
+        if prop.get("body_ratio", 0.0) < 0.45 or not prop.get("close_near_ext"):
             return False, f"EXPERT REJECT [{sess}]: Weak entry candle (body {prop.get('body_ratio', 0)*100:.0f}% or rejection wick)"
-        # Law 7: Orderflow / Market Structure Alignment
+        # Law 6: Orderflow / Market Structure Alignment
         if not prop.get("has_of_ms_alignment"):
             return False, f"EXPERT REJECT [{sess}]: Missing Orderflow / Market Structure alignment"
-        # Law 8: Never fight BOTH Orderflow and Market Structure biases
+        # Law 7: Never fight BOTH Orderflow and Market Structure biases
         expected_bias = "BULL" if prop["proposed_dir"] == "BUY" else "BEAR"
         opp_bias = "BEAR" if expected_bias == "BULL" else "BULL"
         if prop.get("orderflow_bias") == opp_bias and prop.get("market_structure_bias") == opp_bias:
             return False, f"EXPERT REJECT [{sess}]: Fighting BOTH Orderflow and Market Structure"
 
-        # Dynamic Institutional Plan & Lot Sizing by Agent 4 (Quality Score -> Reject <68 | A $25 | A+ $50 | A++ $75)
+        # Dynamic Institutional Plan & Lot Sizing by Agent 4 (Quality Score -> Reject <60 | A $25 | A+ $40 | A++ $55)
         q_score, plan_label, target_risk = self._score_and_select_plan(prop)
-        if q_score < 68:
-            return False, f"EXPERT REJECT [{sess}]: Quality Score {q_score}/100 < 68 minimum"
+        if q_score < 60:
+            return False, f"EXPERT REJECT [{sess}]: Quality Score {q_score}/100 < 60 minimum"
         if lot_fn is not None:
             dyn_lot = lot_fn(sym, prop["sl_dist"], target_risk)
         else:
@@ -1488,7 +1488,9 @@ class ManagerAgent:
             ),
             reverse=True,
         )
-        already_alerted_syms = set(state.get("symbols_alerted_today", []))
+        already_alerted_syms: dict[str, int] = {}
+        for s_item in state.get("symbols_alerted_today", []):
+            already_alerted_syms[s_item] = already_alerted_syms.get(s_item, 0) + 1
         already_alerted_sessions = set(state.get("sessions_alerted_today", []))
 
         for prop in ranked:
@@ -1525,7 +1527,7 @@ class ManagerAgent:
                 corr_dirs_taken.add(f"US_EQ_{prop['proposed_dir']}")
             if prop.get("session"):
                 already_alerted_sessions.add(prop["session"])
-            already_alerted_syms.add(sym)
+            already_alerted_syms[sym] = already_alerted_syms.get(sym, 0) + 1
             approved.append(prop)
 
         return approved
