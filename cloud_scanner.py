@@ -1346,6 +1346,7 @@ def evaluate_once(
 
     for prop in approved:
         sym = prop["symbol"]
+        digits = MARKET_SPECS[sym]["digits"]
         # Real-time live-price slippage guard: never alert if price already ran away (>=40% SL toward TP1) or hit SL!
         live_px, _ = fetch_live_price(sym)
         if live_px is not None:
@@ -1358,6 +1359,11 @@ def evaluate_once(
                 prop["manager_decision"] = f"SKIPPED: Live price {live_px} already moved away from entry {prop['entry']}"
                 continue
         tg_msg = prop["telegram_message"]
+        if live_px is not None:
+            lines = tg_msg.splitlines()
+            if lines:
+                lines[0] = f"{lines[0]} (now {live_px:.{digits}f})"
+                tg_msg = "\n".join(lines)
         if not dry_run and bot_token and chat_id:
             _, info = send_telegram_text(bot_token, chat_id, tg_msg)
             prop["telegram_delivery"] = info
@@ -1497,10 +1503,10 @@ def evaluate_once(
 
 
 def seconds_until_next_m15_close(now_utc: datetime.datetime) -> float:
-    """Sleep accurately until 4 seconds after the next 15-minute candle boundary."""
+    """Sleep accurately until 3 seconds after the next 15-minute candle boundary."""
     next_min = ((now_utc.minute // 15) + 1) * 15
-    target = now_utc.replace(minute=0, second=4, microsecond=0) + datetime.timedelta(minutes=next_min)
-    return max(3.0, (target - now_utc).total_seconds())
+    target = now_utc.replace(minute=0, second=3, microsecond=0) + datetime.timedelta(minutes=next_min)
+    return max(2.0, (target - now_utc).total_seconds())
 
 
 def _safe_evaluate(

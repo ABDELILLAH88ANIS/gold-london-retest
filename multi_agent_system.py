@@ -1191,15 +1191,11 @@ class Agent3_CautiousRiskGuardian:
         tier_a = float(rp.get("tier_a_risk", 25.0))
         tier_app = float(rp.get("tier_app_risk", 75.0))
 
-        in_window = (
-            bar_dt.date() == today_date
-            and session_label is not None
-            and (now_alg - bar_dt).total_seconds() <= 1260
-        )
-        if not in_window:
-            if sym == "BTCUSD":
-                return False, "WAIT: Stale BTCUSD bar (>45m)"
+        if session_label is None:
             return False, f"WAIT: Outside {sym} active sessions (Asia/London/US AM+PM)"
+        bar_age_s = (now_alg - bar_dt).total_seconds()
+        if bar_dt.date() != today_date or bar_age_s > 1800:
+            return False, f"WAIT: Stale {sym} bar ({int(bar_age_s // 60)}m old — waiting for next M15 close)"
         if state.get("stopped_two_losses") or state.get("losses_today", 0) >= 2 or state.get("realized_pnl", 0.0) <= -daily_stop:
             return False, f"RISK VETO: Daily loss stop reached (-${daily_stop:.0f} / 2 losses)"
         if state.get("stopped_profit_cap") or state.get("realized_pnl", 0.0) >= daily_target:
