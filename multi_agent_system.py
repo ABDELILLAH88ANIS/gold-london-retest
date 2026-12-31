@@ -400,7 +400,7 @@ class MarketSpecialistAgent:
         "US30": 100.0,
         "US500": 25.0,
         "GER40": 100.0,
-        "NVDA": 5.0,
+        "XAGUSD": 0.50,
         "BTCUSD": 500.0,
     }
 
@@ -646,7 +646,7 @@ class MarketSpecialistAgent:
             votes["09_OrderBlock_Retest"] = s
         else:
             # Market-specific session break for non-Gold
-            if self.symbol in ("US100", "US30", "US500", "NVDA"):
+            if self.symbol in ("US100", "US30", "US500"):
                 orb = [x for x in bars[:idx] if x["dt"].date() == today_date and x["dt"].hour == 15 and x["dt"].minute == 30]
                 s = "NONE"
                 if orb and 15 <= b["dt"].hour < 22:
@@ -1066,7 +1066,7 @@ class Agent1_MarketWatcher:
         "US30":   [(14, 17, "US_AM"), (17, 22, "US_PM")],
         "US500":  [(14, 17, "US_AM"), (17, 22, "US_PM")],
         "GER40":  [(9, 13, "LONDON"), (14, 18, "US_AM")],
-        "NVDA":   [(15, 18, "US_AM"), (18, 22, "US_PM")],
+        "XAGUSD": [(1, 7, "ASIA"), (8, 13, "LONDON"), (14, 17, "US_AM"), (17, 22, "US_PM")],
         "BTCUSD": [(0, 6, "BTC_24_7_Q1"), (6, 12, "BTC_24_7_Q2"), (12, 18, "BTC_24_7_Q3"), (18, 24, "BTC_24_7_Q4")],
     }
 
@@ -1211,9 +1211,6 @@ class Agent3_CautiousRiskGuardian:
             return False, f"RISK VETO: Max 2 trades/day on {sym} already taken"
         if is_weekend_btc and (state.get("alerts_today", 0) + approved_so_far >= 2):
             return False, "RISK VETO: Max 2 weekend BTCUSD alerts reached"
-        # Alpha Direct prohibits single-stock CFDs (NVDA) and weekend holding
-        if rp.get("account_mode") == "ALPHA_DIRECT" and sym == "NVDA":
-            return False, "RISK VETO: NVDA not available on Alpha Direct"
         if news_blocked:
             return False, f"RISK VETO: High-Impact News window ({news_msg})"
         if state.get("last_alert_bar_by_sym", {}).get(sym) == prop["closed_bar_ts"]:
@@ -1224,6 +1221,8 @@ class Agent3_CautiousRiskGuardian:
             return False, "RISK VETO: Volatility spike candle too large (paranoid stop-hunt guard)"
         if sym == "XAUUSD" and prop["day_move"] > 45.0:
             return False, f"RISK VETO: Gold daily move exhausted (${prop['day_move']} > $45)"
+        if sym == "XAGUSD" and prop["day_move"] > 2.20:
+            return False, f"RISK VETO: Silver daily move exhausted (${prop['day_move']} > $2.20)"
         if prop["adx"] < 20.0:
             return False, f"RISK VETO: Choppy/sideways market (ADX {prop['adx']} < 20)"
         # Paranoid overextension / chase guard (Walk-Forward Sniper: strict RSI 30..70)
@@ -1231,11 +1230,13 @@ class Agent3_CautiousRiskGuardian:
             return False, f"RISK VETO: Overbought chase danger (RSI {prop['rsi14']} > 70)"
         if prop["proposed_dir"] == "SELL" and prop["rsi14"] < 30.0:
             return False, f"RISK VETO: Oversold chase danger (RSI {prop['rsi14']} < 30)"
-        # Correlation Exposure Guards
+        # Correlation Exposure Guards (FX/USD, US Indices, and Precious Metals XAU+XAG)
         if sym in ("EURUSD", "GBPUSD") and f"FX_USD_{prop['proposed_dir']}" in corr_dirs_taken:
             return False, "RISK VETO: Duplicate correlated FX/USD exposure"
-        if sym in ("US100", "US30", "US500", "NVDA") and f"US_EQ_{prop['proposed_dir']}" in corr_dirs_taken:
-            return False, "RISK VETO: Duplicate correlated US Indices/Tech exposure"
+        if sym in ("US100", "US30", "US500") and f"US_EQ_{prop['proposed_dir']}" in corr_dirs_taken:
+            return False, "RISK VETO: Duplicate correlated US Indices exposure"
+        if sym in ("XAUUSD", "XAGUSD") and f"METALS_{prop['proposed_dir']}" in corr_dirs_taken:
+            return False, "RISK VETO: Duplicate correlated Metals (XAU/XAG) exposure"
 
         # Base safety pre-check + remaining daily risk budget (never exceed daily_stop; throttle risk when near daily_target!)
         cur_pnl = float(state.get("realized_pnl", 0.0))
@@ -1276,7 +1277,7 @@ class Agent4_ChiefExpertApprover:
         "US30":   50.0,
         "US500":  38.0,
         "GER40":  38.0,
-        "NVDA":   38.0,
+        "XAGUSD": 38.0,
         "BTCUSD": 50.0,
     }
 
@@ -1289,7 +1290,7 @@ class Agent4_ChiefExpertApprover:
         "US30":   (19, 9),
         "US500":  (15, 7),
         "GER40":  (15, 7),
-        "NVDA":   (15, 7),
+        "XAGUSD": (15, 7),
         "BTCUSD": (19, 9),
     }
 
@@ -1411,7 +1412,7 @@ class ManagerAgent:
         "GBPUSD": 5,
         "GER40":  5,
         "US500":  5,
-        "NVDA":   5,
+        "XAGUSD": 5,
         "US30":   4,
         "BTCUSD": 2,
     }
@@ -1519,8 +1520,10 @@ class ManagerAgent:
             # Book correlation & session locks only after ALL 4 agents approve
             if sym in ("EURUSD", "GBPUSD"):
                 corr_dirs_taken.add(f"FX_USD_{prop['proposed_dir']}")
-            elif sym in ("US100", "US30", "US500", "NVDA"):
+            elif sym in ("US100", "US30", "US500"):
                 corr_dirs_taken.add(f"US_EQ_{prop['proposed_dir']}")
+            elif sym in ("XAUUSD", "XAGUSD"):
+                corr_dirs_taken.add(f"METALS_{prop['proposed_dir']}")
             if prop.get("session"):
                 already_alerted_sessions.add(prop["session"])
             already_alerted_syms[sym] = already_alerted_syms.get(sym, 0) + 1

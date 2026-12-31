@@ -1,9 +1,8 @@
 """
 Gold & Multi-Market Institutional Liquidity Sweep & Consensus Scanner (24/5 Cloud)
 Scans 9 markets across ALL 4 global sessions (Asia, London, New York AM, New York PM — Mon-Fri):
-- Metals: XAUUSD (Gold — 53 Strategies)
+- Metals: XAUUSD (Gold — 59 Strategies), XAGUSD (Silver — 38 Strategies)
 - Indices: US100 (Nasdaq), US30 (Dow Jones), US500 (S&P 500), GER40 (DAX)
-- US Tech Stock CFD (FTM): NVDA (Nvidia)
 - Forex & Crypto: EURUSD, GBPUSD, BTCUSD
 Includes a dedicated 5-Strategy Institutional Liquidity Sweep Suite + strict FTM/Alpha risk controls.
 """
@@ -342,26 +341,28 @@ MARKET_SPECS: dict[str, dict] = {
         "lot_step": 0.01,
         "feeds": [("yahoo", "^GDAXI")],
     },
-    "NVDA": {
-        "label": "Nvidia Corp (NVDA - FTM)",
-        "digits": 2,
-        "asia_start_h": 15,
-        "asia_end_h": 16,
-        "min_asia_w": 0.50,
-        "max_asia_w": 6.00,
-        "min_breakout_body": 0.20,
-        "retest_tol": 0.40,
-        "sl_zone_depth": 0.40,
-        "max_candle": 2.20,
-        "sl_buffer": 0.20,
-        "sl_min": 0.80,
-        "sl_max": 2.20,
+    "XAGUSD": {
+        "label": "Silver (XAGUSD)",
+        "digits": 3,
+        "asia_start_h": 0,
+        "asia_end_h": 6,
+        "min_asia_w": 0.25,
+        "max_asia_w": 2.20,
+        "min_breakout_body": 0.03,
+        "retest_tol": 0.10,
+        "sl_zone_depth": 0.10,
+        "max_candle": 0.60,
+        "sl_buffer": 0.05,
+        "sl_min": 0.20,
+        "sl_max": 0.65,
         "rsi_buy_max": 68.0,
         "rsi_sell_min": 32.0,
-        "contract_val": 100.0,
-        "max_lot": 0.60,
+        "contract_val": 5000.0,
+        "max_lot": 0.05,
         "lot_step": 0.01,
-        "feeds": [("yahoo", "NVDA")],
+        "swissquote": ("XAG", "USD"),
+        "max_spot_basis": 1.50,
+        "feeds": [("okx", "XAG-USDT-SWAP"), ("yahoo", "SI=F")],
     },
     "BTCUSD": {
         "label": "Bitcoin (BTCUSD - 24/7)",
